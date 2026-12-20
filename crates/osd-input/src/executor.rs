@@ -173,7 +173,16 @@ impl<S: EventSink> Executor<S> {
     }
 
     fn move_pointer(&mut self, target: MoveTarget, speed: Option<f64>) -> Result<(), InputError> {
-        let from = self.sink.pointer_position()?;
+        let from = match self.sink.pointer_position() {
+            Ok(position) => position,
+            Err(InputError::PointerUnavailable) => {
+                if let MoveTarget::Absolute(point) = target {
+                    return self.sink.move_absolute(self.geometry.to_screen(point)?, self.held_modifiers);
+                }
+                return Err(InputError::PointerUnavailable);
+            }
+            Err(error) => return Err(error),
+        };
         let to = match target {
             MoveTarget::Absolute(point) => self.geometry.to_screen(point)?,
             MoveTarget::Relative { dx, dy } => self.geometry.offset(from, dx, dy),
@@ -205,8 +214,15 @@ impl<S: EventSink> Executor<S> {
     }
 
     fn glide_to(&mut self, point: Point) -> Result<ScreenPoint, InputError> {
-        let from = self.sink.pointer_position()?;
         let to = self.geometry.to_screen(point)?;
+        let from = match self.sink.pointer_position() {
+            Ok(position) => position,
+            Err(InputError::PointerUnavailable) => {
+                self.sink.move_absolute(to, self.held_modifiers)?;
+                return Ok(to);
+            }
+            Err(error) => return Err(error),
+        };
         let duration = motion::preset_duration(from.distance_to(to), self.config.cursor_speed);
         self.glide(from, to, duration)?;
         Ok(to)
@@ -442,6 +458,19 @@ mod tests {
     }
 
     #[test]
+    fn absolute_move_works_when_initial_pointer_position_is_unavailable() {
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 0.5,
+            width: 2000.0,
+            height: 1200.0,
+        };
+        let mut executor = Executor::new(RecordingSink::default(), geometry, ExecutorConfig::default());
+        run(&mut executor, "move 100,200").expect("absolute move");
+        assert_eq!(mouse_events(&executor), vec![(MouseAction::Move, ScreenPoint { x: 50.0, y: 100.0 }, 1)]);
+    }
+
+    #[test]
     fn explicit_speed_uses_distance_over_speed() {
         let mut executor = executor();
         // 800 picture pixels at 0.5 points per pixel is 400 points, at 800 points per second.
@@ -521,15 +550,20 @@ mod tests {
         assert_eq!(
             keys[0],
             RecordedEvent::Key {
-                keycode: 0x01,
+                keycode: if cfg!(target_os = "linux") { 31 } else { 0x01 },
                 is_down: true,
                 modifiers: Modifiers { command: true, ..Modifiers::default() }
             }
         );
-        assert!(matches!(keys[1], RecordedEvent::Key { keycode: 0x01, is_down: false, .. }));
+        assert!(matches!(
+            keys[1],
+            RecordedEvent::Key { keycode, is_down: false, .. }
+                if keycode == if cfg!(target_os = "linux") { 31 } else { 0x01 }
+        ));
         assert!(matches!(
             keys[2],
-            RecordedEvent::Key { keycode: 0x2C, is_down: true, modifiers } if modifiers.shift
+            RecordedEvent::Key { keycode, is_down: true, modifiers }
+                if keycode == if cfg!(target_os = "linux") { 53 } else { 0x2C } && modifiers.shift
         ));
     }
 
@@ -621,7 +655,9 @@ mod tests {
         assert_eq!(events[0], RecordedEvent::Character('h'));
         assert_eq!(events[1], RecordedEvent::Character('é'));
         assert_eq!(events[2], RecordedEvent::Character('a'));
-        assert!(matches!(events[3], RecordedEvent::Key { keycode: 0x24, is_down: true, .. }));
+        assert!(
+            matches!(events[3], RecordedEvent::Key { keycode, is_down: true, .. } if keycode == keymap::RETURN)
+        );
         assert_eq!(events[5], RecordedEvent::Character('b'));
     }
 
@@ -630,16 +666,24 @@ mod tests {
         let mut executor = executor();
         run(&mut executor, "hold shift").expect("hold");
         assert_eq!(run(&mut executor, "text hi"), Err(InputError::ReleaseFirst("text")));
-        assert_eq!(run(&mut executor, "hotkey spotlight"), Err(InputError::ReleaseFirst("hotkey")));
+        let hotkey = if cfg!(target_os = "linux") { "app_switcher" } else { "spotlight" };
+        assert_eq!(run(&mut executor, &format!("hotkey {hotkey}")), Err(InputError::ReleaseFirst("hotkey")));
     }
 
     #[test]
     fn hotkey_sends_its_chord() {
         let mut executor = executor();
-        run(&mut executor, "hotkey spotlight").expect("hotkey");
+        let hotkey = if cfg!(target_os = "linux") { "app_switcher" } else { "spotlight" };
+        run(&mut executor, &format!("hotkey {hotkey}")).expect("hotkey");
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             executor.sink().events[0],
             RecordedEvent::Key { keycode: 0x31, is_down: true, modifiers } if modifiers.command
+        ));
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            executor.sink().events[0],
+            RecordedEvent::Key { keycode: 15, is_down: true, modifiers } if modifiers.option
         ));
         assert_eq!(
             run(&mut executor, "hotkey teleport"),
@@ -773,7 +817,13 @@ mod tests {
         assert!(executor.is_holding());
         run_flaky_release(&mut executor);
         let events = key_events(&executor.sink().inner.events);
-        assert_eq!(events, vec![(0x00, true), (0x00, false)]);
+        assert_eq!(
+            events,
+            vec![
+                (if cfg!(target_os = "linux") { 30 } else { 0x00 }, true),
+                (if cfg!(target_os = "linux") { 30 } else { 0x00 }, false)
+            ]
+        );
         assert!(!executor.is_holding());
     }
 

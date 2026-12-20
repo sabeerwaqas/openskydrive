@@ -31,7 +31,6 @@ use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
 use std::collections::HashMap;
 use std::io::Write;
-use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -128,7 +127,7 @@ impl Shared {
 /// Returns an error when a permission, the API key, the screen or an audio device is missing.
 pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
-    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    let api_key = crate::secrets::load_api_key(&options.keychain_service, &options.keychain_account)?;
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -293,28 +292,6 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     drop(key_monitor);
     drop(audio);
     Ok(())
-}
-
-/// Reads the API key from the environment, or from the macOS keychain through the system's
-/// own `security` tool, which the keychain already trusts to read the item.
-fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        let key = ApiKey::new(&key);
-        if !key.is_empty() {
-            return Ok(key);
-        }
-    }
-    let output = Process::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .context("could not run /usr/bin/security")?;
-    let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
-    if !output.status.success() || key.is_empty() {
-        anyhow::bail!(
-            "no OpenAI API key: set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
-        );
-    }
-    Ok(key)
 }
 
 /// Starts the microphone and speaker. With echo cancellation the microphone stays open all

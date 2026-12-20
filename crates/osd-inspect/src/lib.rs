@@ -3,6 +3,8 @@
 //! The model asks for this with `inspect` when a picture alone is not enough, for example to
 //! read small text or to find a control's exact position.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -58,6 +60,12 @@ pub enum InspectError {
     /// No app is frontmost.
     #[error("There is no frontmost app to inspect.")]
     NoFrontmostApp,
+    /// AT-SPI could not be reached or the desktop does not expose the requested data.
+    #[error("Linux accessibility inspection is unavailable: {0}")]
+    AccessibilityUnavailable(String),
+    /// The frontmost app is a known password manager or credential store.
+    #[error("Refusing to inspect a protected credential application.")]
+    ProtectedApplication,
 }
 
 /// Limits that keep the outline small enough to send to the model.

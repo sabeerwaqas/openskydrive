@@ -50,7 +50,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             "tools": [{
                 "type": "function",
                 "name": TOOL_NAME,
-                "description": "Use the mouse and keyboard and draw on the user's screen. \
+                "description": "Execute the command lines allowed by the session instructions. \
                     One command per line; lines run in order as they arrive.",
                 "parameters": {
                     "type": "object",

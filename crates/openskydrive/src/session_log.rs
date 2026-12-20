@@ -1,32 +1,63 @@
-//! A plain-text record of each live session, kept on this Mac.
+//! A private plain-text record of each live session.
 //!
-//! One file per session under `~/Library/Logs/OpenSkyDrive`. It holds what was said, which
-//! commands ran and how each batch ended, so a session can be understood afterwards. Text the
-//! model typed is recorded only as a length, and pictures and audio are never written.
+//! One file per session under `~/Library/Logs/OpenSkyDrive` on macOS, or under the XDG state
+//! directory on Linux. It holds what was said, which commands ran and how each batch ended, so a
+//! session can be understood afterwards. Text the model typed is recorded only as a length, and
+//! pictures and audio are never written.
 
-use std::fs::{File, OpenOptions};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use std::fs::File;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::fs::OpenOptions;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use std::time::Instant;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many session files are kept; older ones are deleted when a session starts.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const FILES_KEPT: usize = 30;
 /// Longest detail written for one entry, in characters.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MAX_DETAIL_CHARS: usize = 2000;
 const PREFIX: &str = "session-";
 const SUFFIX: &str = ".log";
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 static CURRENT: OnceLock<SessionLog> = OnceLock::new();
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 struct SessionLog {
     file: Mutex<File>,
     started: Instant,
 }
 
 /// The folder session files live in, or `None` when the home folder is unknown.
+#[cfg(target_os = "macos")]
 pub fn directory() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Logs/OpenSkyDrive"))
+}
+
+/// The XDG state folder for session records, or `None` when no suitable base directory exists.
+#[cfg(target_os = "linux")]
+pub fn directory() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let state_home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    linux_directory(home.as_deref(), state_home.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_directory(home: Option<&Path>, state_home: Option<&Path>) -> Option<PathBuf> {
+    state_home
+        .filter(|path| path.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|path| path.join(".local/state")))
+        .map(|path| path.join("openskydrive"))
 }
 
 /// Starts this session's file and removes the oldest files beyond the limit. Returns the
@@ -34,6 +65,7 @@ pub fn directory() -> Option<PathBuf> {
 ///
 /// # Errors
 /// Returns an error when the folder or the file cannot be created.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn start() -> std::io::Result<PathBuf> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
@@ -50,6 +82,7 @@ pub fn start() -> std::io::Result<PathBuf> {
 }
 
 /// Appends one entry to the session file. Does nothing when no session file is open.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn record(kind: &str, detail: &str) {
     let Some(log) = CURRENT.get() else { return };
     let line = format_entry(log.started.elapsed().as_secs_f64(), kind, detail);
@@ -76,18 +109,21 @@ pub fn session_files(directory: &Path) -> Vec<String> {
 }
 
 /// Creates the file readable by its owner only: it holds what was said in the session.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new().create(true).append(true).mode(0o600).open(path)
 }
 
 /// Of `names` sorted newest first, the ones beyond the newest `keep`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn files_to_prune(names: &[String], keep: usize) -> &[String] {
     names.get(keep..).unwrap_or_default()
 }
 
 /// One line of the file: seconds since the session started, the kind of entry, the detail.
 /// Control characters are replaced so one entry is always one line.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn format_entry(elapsed_seconds: f64, kind: &str, detail: &str) -> String {
     let detail: String = detail
         .chars()
@@ -98,6 +134,7 @@ fn format_entry(elapsed_seconds: f64, kind: &str, detail: &str) -> String {
 }
 
 /// `YYYYMMDD-HHMMSSZ` for a number of seconds since 1970, in UTC.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn utc_stamp(seconds: u64) -> String {
     let days = seconds / 86_400;
     let rest = seconds % 86_400;
@@ -106,6 +143,7 @@ fn utc_stamp(seconds: u64) -> String {
 }
 
 /// The calendar date of a day count since 1970-01-01 (proleptic Gregorian calendar).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     // Shift the epoch to 0000-03-01 so leap days fall at the end of each 400-year cycle.
     let shifted = days + 719_468;
@@ -123,6 +161,28 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_logs_use_absolute_xdg_state_home_or_the_home_fallback() {
+        assert_eq!(
+            linux_directory(Some(Path::new("/home/test")), Some(Path::new("/state"))),
+            Some(PathBuf::from("/state/openskydrive"))
+        );
+        assert_eq!(
+            linux_directory(Some(Path::new("/home/test")), None),
+            Some(PathBuf::from("/home/test/.local/state/openskydrive"))
+        );
+        assert_eq!(
+            linux_directory(Some(Path::new("/home/test")), Some(Path::new("relative"))),
+            Some(PathBuf::from("/home/test/.local/state/openskydrive"))
+        );
+        assert_eq!(linux_directory(None, None), None);
+        assert_eq!(
+            linux_directory(None, Some(Path::new("/state"))),
+            Some(PathBuf::from("/state/openskydrive"))
+        );
+    }
 
     #[test]
     fn stamps_are_utc_calendar_dates() {

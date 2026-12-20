@@ -3,6 +3,8 @@
 //! The pure parts (picture sizing, skipping unchanged pictures) live here; the macOS capture
 //! itself is in [`macos`].
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -93,6 +95,14 @@ pub enum CaptureError {
     /// Screen Recording permission is missing.
     #[error("Screen Recording permission is missing. Run `openskydrive doctor --request`.")]
     PermissionDenied,
+    /// The user canceled the desktop portal's screen-source selection.
+    #[error("Screen capture selection was canceled in the desktop portal.")]
+    Cancelled,
+    /// A desktop ScreenCast portal is not installed or available.
+    #[error(
+        "Linux screen capture requires an XDG ScreenCast portal and PipeWire. Install xdg-desktop-portal and your desktop's portal backend, then retry from a graphical session."
+    )]
+    PortalUnavailable,
     /// macOS reported no display to capture.
     #[error("There is no display to capture.")]
     NoDisplay,

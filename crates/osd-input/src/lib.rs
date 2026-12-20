@@ -54,10 +54,10 @@ pub enum InputError {
     #[error("{0}")]
     Other(String),
     /// The operating system refused to create or post an event.
-    #[error("macOS could not create {0}.")]
+    #[error("The desktop could not create {0}.")]
     EventCreation(&'static str),
     /// The pointer position could not be read, so pointer commands cannot be placed safely.
-    #[error("macOS could not report the pointer position.")]
+    #[error("The desktop could not report the pointer position.")]
     PointerUnavailable,
     /// The frontmost app holds secrets and is never controlled or read.
     #[error("{0} is protected; OpenSkyDrive does not control or read it.")]
@@ -65,9 +65,7 @@ pub enum InputError {
     /// The session was cancelled; nothing further is executed.
     #[error("Input was cancelled.")]
     Cancelled,
-    /// Accessibility permission is missing.
-    #[error(
-        "Input permission is missing. Allow this app in System Settings > Privacy & Security > Accessibility."
-    )]
+    /// Input permission is missing.
+    #[error("Input permission is missing or was not approved in the desktop portal.")]
     PermissionDenied,
 }

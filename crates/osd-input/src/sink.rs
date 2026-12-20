@@ -41,6 +41,14 @@ pub trait EventSink {
         modifiers: Modifiers,
     ) -> Result<(), InputError>;
 
+    /// Moves to an absolute screen position when the current pointer position is unknown.
+    ///
+    /// Backends that can move absolutely without first querying pointer state should override
+    /// this method. The default preserves the regular mouse-event behavior.
+    fn move_absolute(&mut self, at: ScreenPoint, modifiers: Modifiers) -> Result<(), InputError> {
+        self.mouse(MouseAction::Move, MouseButton::Left, at, 1, modifiers)
+    }
+
     /// Posts a key down or key up for a virtual keycode.
     ///
     /// # Errors

@@ -32,6 +32,119 @@ window and no wake word: you start it, you talk, and it works on the screen in f
 > It is early and experimental, and it controls your **real** mouse and keyboard. Read
 > [SECURITY.md](SECURITY.md) before you run it.
 
+Ubuntu support is experimental and is not feature-equivalent to macOS. On Linux,
+`openskydrive doctor` reports detected desktop capabilities, `openskydrive capture
+/tmp/screen.jpg` saves one user-selected XDG portal capture through PipeWire, and
+`openskydrive inspect` reads the active window through AT-SPI when the application exposes
+its accessibility tree. Prefer selecting a single window: a display capture is not filtered
+for protected applications. A restricted live Realtime session can see portal-approved screen
+pictures at startup and when you speak, and can launch installed apps when you ask; it cannot
+otherwise control the desktop. On a Wayland session, `start --portal-input` additionally asks
+the desktop portal for explicit screen, pointer, and keyboard approval. The approved session
+supports absolute-coordinate mouse actions, mapped keyboard input, scrolling after positioning,
+app launching, and AT-SPI inspection. This is opt-in and limited: Wayland does not report
+physical mouse/keyboard activity to the app, so that activity will not interrupt automation;
+press Ctrl-C in the terminal to stop it. A global click-through drawing overlay, zoom, and
+visual-target commands are unavailable. `openskydrive launch "Text Editor"` can also start an
+installed application by its exact desktop name or XDG desktop-file ID.
+`openskydrive audio-check` briefly opens the default CPAL input and output streams, discards
+captured samples, and reports that Linux echo cancellation is unavailable. See the
+[portability audit](PORTABILITY.md) for current status and Wayland/X11 safety boundaries.
+
+The Linux Secret Service credential commands are available independently of the desktop runtime:
+`cargo run -p openskydrive -- credentials set`, `check`, and `delete`. `set` prompts without
+echoing the key; no plaintext credential fallback is used.
+
+### OpenCode voice mode (no OpenAI API key)
+
+With the OpenCode CLI installed, start a continuous spoken session:
+
+```bash
+scripts/linux-run.sh start --opencode --portal-input
+```
+
+After the one-time download of an English speech-recognition model (~148 MB), speech
+recognition and spoken replies run locally. Say a request such as “Open Google Chrome and go
+to draw.io”; it listens again after each reply. Say “stop listening” or press Ctrl-C to exit.
+Use `--no-log` if you do not want recognized text and actions written to local session logs.
+For text-only requests, keep using `--no-audio --say "your request"`.
+
+The default model is `opencode/nemotron-3.5-super-vl-free`; change it with
+`--opencode-model <provider/model>` to a model shown by `opencode models`. Before the session
+starts, OpenSkyDrive asks for consent to send your recognized words and selected screen images
+to OpenCode's hosted service. Raw microphone audio is not uploaded. This is not local/offline
+AI: network access, provider availability, and free-model quotas apply.
+`--portal-input` requests Wayland screen, pointer, and keyboard permissions and is required
+for mouse/keyboard actions; without it, screen questions and application launching work, but
+desktop input commands are refused. The session
+does not listen for interruptions while the model or an action is running; Ctrl-C stops the
+session and attempts to release held input. Drawing overlays and arbitrary shell commands are
+not supported.
+
+### Codex CLI voice mode (OpenAI API billing)
+
+If you prefer Codex, install and authenticate the Codex CLI locally:
+
+```bash
+npm install --global @openai/codex
+codex login
+codex login status
+scripts/linux-run.sh start --codex --portal-input
+```
+
+API-key authentication requires an OpenAI API key with billing enabled; an OpenRouter key or
+a ChatGPT subscription does not provide this API access. Keep the key inside Codex's local
+login flow or in a shell-only `CODEX_API_KEY` environment variable—never paste it into chat
+or a command-line argument.
+
+Codex receives the recognized request and selected screen image only after consent. Microphone
+audio remains local. The Codex backend uses an ephemeral CLI session, disables shell, web search,
+apps, hooks, and subagents, and restricts any remaining execution to a read-only sandbox. OpenSkyDrive
+still validates every returned desktop action against its own command language. You can use
+`--no-audio --say "Open Google Chrome"` for one typed request instead.
+
+### Ubuntu development build
+
+Use Ubuntu 22.04 or later and Rust 1.90 or later. Install the native build dependencies, then
+build and run the Linux CLI:
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential cmake curl pkg-config libasound2-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libclang-dev libglib2.0-bin speech-dispatcher
+rustup toolchain install 1.90.0
+scripts/linux-build.sh
+scripts/linux-run.sh doctor
+```
+
+`scripts/linux-run.sh` runs the built CLI; for example, use `scripts/linux-run.sh inspect`,
+`scripts/linux-run.sh capture /tmp/screen.jpg`, or `scripts/linux-run.sh launch "Text Editor"`.
+It does not reuse the macOS app-bundling script.
+To install the release binary, GNOME application-menu entry, and icon under `~/.local`, run
+`scripts/linux-install.sh`. Set `PREFIX` or pass an absolute prefix to install elsewhere.
+
+To try the launch-only voice assistant, store your Realtime API key in the desktop's Secret
+Service, then start a session:
+
+```bash
+scripts/linux-run.sh credentials set
+scripts/linux-run.sh start
+```
+
+The first session capture asks you to select a screen or window. Ask about what is visible or
+ask it to open an installed app, such as “Open Google Chrome.” The portal's selection restore
+token is kept only in memory while the app runs, when the desktop supports it. For a text-only
+request without microphone or speaker access, use
+`scripts/linux-run.sh start --no-audio --say "Open Google Chrome"`. The text-only session
+exits after its reply. To enable the limited Wayland pointer and keyboard controls, explicitly
+run `scripts/linux-run.sh start --portal-input` and approve the portal dialog. Do not use the
+desktop while the assistant is acting: physical input cannot be detected for interruption.
+Ctrl-C attempts to release held input before exiting. To combine portal input with a text-only
+request, pass both `--portal-input --no-audio --say "Open Google Chrome and navigate to draw.io"`.
+The app can use ordinary controls in a target application, but cannot draw in a global overlay.
+The Realtime connection requires network access and a key with API access. The live API flow
+and portal-authorized input actions have not yet been verified end to end.
+
 ## Demo
 
 Real sessions, recorded on a Mac. The request is the line at the top or bottom of each clip.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenSkyDrive
+Comment=Voice assistant for your desktop
+Exec=openskydrive start
+Icon=openskydrive
+Terminal=true
+Categories=Utility;Accessibility;
+StartupNotify=false

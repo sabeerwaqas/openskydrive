@@ -1,20 +1,38 @@
-//! OpenSkyDrive: voice-first computer control for macOS.
+//! OpenSkyDrive: voice-first computer control for macOS, with Linux support in progress.
 
 #[cfg(target_os = "macos")]
 mod audio_check;
+#[cfg(target_os = "linux")]
+mod audio_check_linux;
 #[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
 mod doctor;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+mod doctor_linux;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod gate;
+#[cfg(target_os = "linux")]
+mod input_linux;
+#[cfg(target_os = "linux")]
+mod launcher_linux;
+#[cfg(target_os = "linux")]
+mod linux_desktop_live;
+#[cfg(target_os = "linux")]
+mod linux_live;
+#[cfg(target_os = "linux")]
+mod linux_opencode;
+#[cfg(target_os = "linux")]
+mod linux_voice;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod runner;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod secrets;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session_log;
 #[cfg(target_os = "macos")]
 mod status_item;
@@ -36,6 +54,7 @@ struct Cli {
 }
 
 /// `path` as given when it is absolute, otherwise inside `base`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve(base: Option<&std::path::Path>, path: &std::path::Path) -> std::path::PathBuf {
     match base {
         Some(base) if path.is_relative() => base.join(path),
@@ -53,9 +72,9 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Report which macOS permissions are granted.
+    /// Report desktop permission and capability status.
     Doctor {
-        /// Ask macOS to show its permission prompts for anything missing.
+        /// Ask the platform to show permission prompts where supported.
         #[arg(long)]
         request: bool,
     },
@@ -71,7 +90,7 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(StartOptions),
-    /// Play a short test sound and report how well echo cancellation works here.
+    /// Check audio devices and echo-cancellation availability.
     AudioCheck,
     /// Show the agent cursor in every mood. Nothing is clicked or typed.
     CursorDemo {
@@ -90,6 +109,40 @@ enum CliCommand {
     },
     /// Read commands from standard input, one per line, and carry them out.
     Run(RunOptions),
+    /// Manage the OpenAI API key in the Linux Secret Service.
+    #[cfg(target_os = "linux")]
+    Credentials {
+        #[command(subcommand)]
+        command: CredentialCommand,
+    },
+    /// Launch an installed application by exact name or desktop-file ID.
+    #[cfg(target_os = "linux")]
+    Launch {
+        /// Application name or desktop-file ID from an installed XDG desktop entry.
+        app: String,
+    },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Subcommand)]
+enum CredentialCommand {
+    /// Prompt securely and store or replace an API key.
+    Set(CredentialOptions),
+    /// Delete the API key from Secret Service.
+    Delete(CredentialOptions),
+    /// Check that an API key can be read without displaying it.
+    Check(CredentialOptions),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, clap::Args)]
+struct CredentialOptions {
+    /// Secret Service entry name.
+    #[arg(long, default_value = "openskydrive.openai")]
+    service: String,
+    /// Secret Service account name.
+    #[arg(long, default_value = "default")]
+    account: String,
 }
 
 /// Options for the `start` subcommand.
@@ -102,12 +155,13 @@ struct StartOptions {
     #[arg(long, default_value = "marin")]
     voice: String,
     /// Largest width in pixels of the pictures sent to the model.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
-    /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
+    /// Credential-store service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
     #[arg(long, default_value = "openskydrive.openai")]
     keychain_service: String,
-    /// Keychain account that holds the OpenAI API key.
+    /// Credential-store account that holds the OpenAI API key.
     #[arg(long, default_value = "default")]
     keychain_account: String,
     /// Send this text as the first request instead of waiting for speech.
@@ -116,8 +170,26 @@ struct StartOptions {
     /// Do not open the microphone or the speaker.
     #[arg(long)]
     no_audio: bool,
+    /// Ask the Wayland desktop portal for keyboard and pointer access. Manual physical input
+    /// does not automatically interrupt a portal-authorized session.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    portal_input: bool,
+    /// Use the hosted OpenCode model instead of Realtime; voice mode is default.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with = "codex")]
+    opencode: bool,
+    /// Use the Codex CLI and OpenAI API instead of OpenCode or Realtime.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with = "opencode")]
+    codex: bool,
+    /// OpenCode model identifier, as listed by `opencode models`; transcripts and screen images are sent after consent.
+    #[cfg(target_os = "linux")]
+    #[arg(long, default_value = "opencode/nemotron-3.5-super-vl-free")]
+    opencode_model: String,
     /// Seconds between checks for a changed screen while nothing is running. When the screen
     /// has changed, the model gets a new picture. 0 turns this off.
+    #[cfg(target_os = "macos")]
     #[arg(long, default_value_t = 3.0, value_parser = parse_seconds)]
     watch_seconds: f64,
     /// Minutes after which the session is renewed. The service ends sessions at 60 minutes;
@@ -129,24 +201,29 @@ struct StartOptions {
     no_log: bool,
     /// Let screen recordings and screen sharing see the drawings, for making a video. The
     /// assistant's own pictures still leave them out. Use the packaged app (`scripts/osd`).
+    #[cfg(target_os = "macos")]
     #[arg(long)]
     record: bool,
     /// The vision model that `find` asks for exact positions of things the voice model
     /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
     /// `find` off.
+    #[cfg(target_os = "macos")]
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
+    #[cfg(target_os = "macos")]
     #[arg(long)]
     no_cursor: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
+    #[cfg(target_os = "macos")]
     #[arg(long)]
     no_echo_cancellation: bool,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
+    #[cfg(target_os = "macos")]
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
 }
@@ -198,14 +275,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Writes `text` to standard output. A closed pipe is not an error worth reporting.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn print_stdout(text: &str) {
     use std::io::Write;
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
 }
 
 /// Prints the latest session's record, its path, or the list of kept records.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     let directory = session_log::directory().context("the home folder is unknown")?;
@@ -238,12 +315,90 @@ fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() -> anyhow::Result<()> {
-    let _ = Cli::parse();
-    anyhow::bail!("OpenSkyDrive only runs on macOS")
+#[cfg(target_os = "linux")]
+fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
+    use anyhow::Context;
+    eprintln!(
+        "Choose a window where possible. A display capture is not filtered for protected applications."
+    );
+    let frame = osd_capture::linux::capture_once(max_width)?;
+    std::fs::write(path, &frame.jpeg).with_context(|| format!("could not write {}", path.display()))?;
+    print_stdout(&format!("Saved {}x{} screen capture to {}.\n", frame.width, frame.height, path.display()));
+    Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn main() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    let cli = Cli::parse();
+    let base = cli.working_dir.as_deref();
+    match cli.command {
+        CliCommand::Doctor { request } => return doctor_linux::report(request),
+        CliCommand::Logs { path, list } => return show_logs(path, list),
+        CliCommand::Capture { path, max_width } => {
+            return capture_once(&resolve(base, &path), max_width);
+        }
+        CliCommand::Inspect => {
+            let snapshot = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()?
+                .block_on(osd_inspect::linux::snapshot())?;
+            print_stdout(&osd_inspect::render(
+                &snapshot,
+                |frame| {
+                    Some([
+                        frame.x.round() as i64,
+                        frame.y.round() as i64,
+                        (frame.x + frame.width).round() as i64,
+                        (frame.y + frame.height).round() as i64,
+                    ])
+                },
+                osd_inspect::RenderLimits::default(),
+            ));
+            return Ok(());
+        }
+        CliCommand::AudioCheck => return audio_check_linux::run(),
+        CliCommand::Launch { app } => {
+            let app = launcher_linux::launch_by_name(&app)?;
+            print_stdout(&format!("Launched {app}.\n"));
+            return Ok(());
+        }
+        CliCommand::Start(options) => return linux_live::run(options),
+        CliCommand::Credentials { command } => {
+            return match command {
+                CredentialCommand::Set(options) => {
+                    let value = rpassword::prompt_password("OpenAI API key: ")
+                        .context("could not read the API key securely")?;
+                    secrets::store_api_key(&options.service, &options.account, &value)?;
+                    print_stdout("OpenAI API key stored in Secret Service.\n");
+                    Ok(())
+                }
+                CredentialCommand::Delete(options) => {
+                    secrets::delete_api_key(&options.service, &options.account)?;
+                    print_stdout("OpenAI API key deleted from Secret Service.\n");
+                    Ok(())
+                }
+                CredentialCommand::Check(options) => {
+                    secrets::load_api_key(&options.service, &options.account)?;
+                    print_stdout("An OpenAI API key is available.\n");
+                    Ok(())
+                }
+            };
+        }
+        _ => {}
+    }
+    anyhow::bail!(
+        "This command does not yet have a Linux desktop backend. Run `openskydrive doctor` to check Linux desktop capabilities."
+    )
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+fn main() -> anyhow::Result<()> {
+    let _ = Cli::parse();
+    anyhow::bail!("OpenSkyDrive is supported on macOS; Linux support is in progress")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +470,7 @@ mod tests {
         Cli::try_parse_from(std::iter::once("openskydrive").chain(arguments.iter().copied()))
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn start_shows_the_cursor_unless_told_not_to() {
         let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start"]) else {
@@ -327,6 +483,7 @@ mod tests {
         assert!(options.no_cursor);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_cursor_flag_takes_no_value() {
         assert!(parse_cli(&["start", "--no-cursor=yes"]).is_err());
@@ -350,5 +507,52 @@ mod tests {
     fn cursor_demo_needs_a_folder_after_snapshots_and_rejects_unknown_flags() {
         assert!(parse_cli(&["cursor-demo", "--snapshots"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--no-cursor"]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_doctor_accepts_the_non_interactive_request_flag() {
+        assert!(matches!(
+            parse_cli(&["doctor", "--request"]),
+            Ok(Cli { command: CliCommand::Doctor { request: true }, .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opencode_start_accepts_text_and_an_optional_portal_input_flag() {
+        let parsed =
+            parse_cli(&["start", "--opencode", "--no-audio", "--say", "Open Chrome", "--portal-input"]);
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+            panic!("OpenCode text session should parse");
+        };
+        assert!(options.opencode);
+        assert!(options.portal_input);
+        assert_eq!(options.opencode_model, "opencode/nemotron-3.5-super-vl-free");
+        assert_eq!(options.say.as_deref(), Some("Open Chrome"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opencode_start_defaults_to_voice_mode() {
+        let parsed = parse_cli(&["start", "--opencode", "--portal-input"]);
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+            panic!("OpenCode voice session should parse");
+        };
+        assert!(options.opencode);
+        assert!(!options.no_audio);
+        assert!(options.say.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_start_accepts_voice_mode_and_conflicts_with_opencode() {
+        let parsed = parse_cli(&["start", "--codex", "--portal-input"]);
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+            panic!("Codex voice session should parse");
+        };
+        assert!(options.codex);
+        assert!(!options.no_audio);
+        assert!(parse_cli(&["start", "--codex", "--opencode"]).is_err());
     }
 }
