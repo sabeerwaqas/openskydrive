@@ -1,9 +1,16 @@
 //! Text → [`Command`] parsing.
 
 use crate::{
-    AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style,
+    AimedAction, Color, Command, ElementAction, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape,
+    ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
 };
+
+/// Longest wait a single `wait` may ask for.
+const MAX_WAIT_MILLISECONDS: u64 = 30_000;
+/// Wait used when `up to` is not given.
+const DEFAULT_WAIT_MILLISECONDS: u64 = 5_000;
+/// Most characters of text a `wait for` may look for.
+pub const MAX_WAIT_TEXT_CHARS: usize = 200;
 
 /// Longest pause a single `sleep` may request, so a bad command cannot stall a session.
 const MAX_SLEEP_MILLISECONDS: u64 = 60_000;
@@ -76,17 +83,31 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "click" => parse_click(rest),
         "drag" => parse_drag(rest),
         "scroll" => parse_scroll(rest),
+        // `press #` alone, or `# x3`, is the hash key.
+        "press"
+            if rest
+                .strip_prefix('#')
+                .is_some_and(|after| after.starts_with(|character: char| character.is_ascii_digit())) =>
+        {
+            parse_element(rest, "press")
+        }
         "press" => parse_press(rest),
+        "fill" => parse_element(raw_rest.trim_start().trim_end_matches(['\r', '\n']), "fill"),
+        "pick" => parse_element(rest, "pick"),
         "hold" => parse_hold(rest),
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
+        "wait" => parse_wait(rest),
         "open" => parse_open(rest),
+        "window" => parse_window(rest),
         "find" => parse_find(rest),
         "zoom" => parse_point(rest)
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
+        "read" => no_arguments(rest, Command::Read, "read", "read"),
+        "grid" => parse_grid(rest),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
         "rect" => parse_rect(rest),
@@ -278,12 +299,26 @@ fn parse_press(rest: &str) -> Result<Command, ParseError> {
         }
         None => 1,
     };
+    if looks_like_a_bare_count(&tokens) {
+        return Err(usage(
+            "press",
+            "press KEY xN repeats a key, as in press down x3; a digit after a named key is not a count",
+        ));
+    }
     let chords = tokens.into_iter().map(key_chord).collect::<Option<Vec<_>>>().ok_or_else(error)?;
     let presses = u32::try_from(chords.len()).ok().and_then(|count| count.checked_mul(times));
     if chords.is_empty() || times == 0 || !presses.is_some_and(|presses| presses <= MAX_KEY_PRESSES) {
         return Err(error());
     }
     Ok(Command::Keys { chords, times })
+}
+
+/// True for a row such as `down 3`: a digit key after a named key is almost always a count
+/// written without its `x`. A row of only characters, such as `1 2 3`, is typed as it is.
+fn looks_like_a_bare_count(tokens: &[&str]) -> bool {
+    let Some((last, before)) = tokens.split_last() else { return false };
+    let is_digit = last.len() == 1 && last.bytes().all(|byte| byte.is_ascii_digit());
+    is_digit && before.iter().any(|token| token.chars().count() > 1)
 }
 
 /// Reads a repeat count written `xN`, as in `x10`. A bare `x` is the key, not a count.
@@ -311,6 +346,51 @@ fn parse_text(rest: &str) -> Result<Command, ParseError> {
         return Err(usage("text", "text TEXT"));
     }
     Ok(Command::Text(rest.to_owned()))
+}
+
+/// The most characters `fill` types or `pick` looks for.
+pub const MAX_ELEMENT_TEXT_CHARS: usize = 2000;
+
+/// Parses `press #N`, `fill #N TEXT` and `pick #N OPTION`.
+fn parse_element(rest: &str, verb: &'static str) -> Result<Command, ParseError> {
+    let error = || {
+        usage(
+            verb,
+            match verb {
+                "press" => "press #N clicks control N from the last read",
+                "fill" => "fill #N TEXT replaces what field N from the last read holds with TEXT",
+                _ => "pick #N OPTION opens menu N from the last read and chooses OPTION",
+            },
+        )
+    };
+    let rest = rest.strip_prefix('#').ok_or_else(error)?;
+    let digits = rest.find(|character: char| !character.is_ascii_digit()).unwrap_or(rest.len());
+    let number = rest[..digits]
+        .parse::<usize>()
+        .ok()
+        .filter(|number| (1..=9999).contains(number))
+        .ok_or_else(error)?;
+    let text = &rest[digits..];
+    let action = match verb {
+        "press" if text.trim().is_empty() => ElementAction::Press,
+        "fill" | "pick" => {
+            // One separating space; the rest is the text, as written.
+            let text = text.strip_prefix(' ').ok_or_else(error)?;
+            let is_valid = !text.trim().is_empty()
+                && text.chars().count() <= MAX_ELEMENT_TEXT_CHARS
+                && !text.chars().any(char::is_control);
+            if !is_valid {
+                return Err(error());
+            }
+            if verb == "fill" {
+                ElementAction::Fill(text.to_owned())
+            } else {
+                ElementAction::Pick(text.trim().to_owned())
+            }
+        }
+        _ => return Err(error()),
+    };
+    Ok(Command::Element { number, action })
 }
 
 fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
@@ -355,6 +435,11 @@ fn aimed(action: AimedAction, description: &str) -> Option<Command> {
     }
     let targets: Vec<String> =
         description.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    // `click on 640,400` is a position, not a description: looking it up would send a
+    // picture away to find the text "640,400".
+    if targets.iter().any(|target| parse_point(target).is_some()) {
+        return None;
+    }
     let is_count_right = match action {
         AimedAction::Drag { .. } => (2..=MAX_TARGETS).contains(&targets.len()),
         AimedAction::Move | AimedAction::Click { .. } => targets.len() == 1,
@@ -370,20 +455,54 @@ const MAX_FIND_CHARS: usize = 400;
 /// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
 /// option or a path, so the command can only ever name an installed app.
 fn parse_open(rest: &str) -> Result<Command, ParseError> {
+    let lowered = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return web_address::web_address(rest).map(Command::OpenAddress).ok_or_else(|| {
+            usage(
+                "open",
+                "open https://ADDRESS opens a web page in the default browser: http or https only, no spaces, nothing before the host such as name@",
+            )
+        });
+    }
     let is_name = !rest.is_empty()
         && rest.chars().count() <= MAX_APP_NAME_CHARS
         && !rest.starts_with(['-', '.', '~'])
         && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
     if !is_name {
-        return Err(usage("open", "open APP NAME, for example open Safari"));
+        return Err(usage(
+            "open",
+            "open APP NAME, for example open Safari, or open https://ADDRESS for a web page",
+        ));
     }
     Ok(Command::Open(rest.to_owned()))
+}
+
+/// Parses `window left|right|maximize|minimize|close`.
+fn parse_window(rest: &str) -> Result<Command, ParseError> {
+    let action = match rest.to_ascii_lowercase().as_str() {
+        "left" => WindowAction::Left,
+        "right" => WindowAction::Right,
+        "maximize" | "maximise" => WindowAction::Maximize,
+        "minimize" | "minimise" => WindowAction::Minimize,
+        "close" => WindowAction::Close,
+        _ => {
+            return Err(usage(
+                "window",
+                "window left, window right, window maximize, window minimize or window close; it acts on the frontmost window",
+            ));
+        }
+    };
+    Ok(Command::Window(action))
 }
 
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
 /// what to look for, so anything printable is accepted, up to a length limit.
 fn parse_find(rest: &str) -> Result<Command, ParseError> {
-    if !is_description(rest) {
+    let parts: Vec<&str> = rest.split(';').map(str::trim).filter(|part| !part.is_empty()).collect();
+    if !is_description(rest)
+        || !(1..=MAX_TARGETS).contains(&parts.len())
+        || parts.iter().any(|part| parse_point(part).is_some())
+    {
         return Err(usage("find", "find DESCRIPTION, for example find the e4 square; the Send button"));
     }
     Ok(Command::Find(rest.to_owned()))
@@ -398,6 +517,96 @@ fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
         Ok(milliseconds) if milliseconds <= MAX_SLEEP_MILLISECONDS => Ok(Command::Sleep { milliseconds }),
         _ => Err(usage("sleep", USAGE)),
     }
+}
+
+fn parse_grid(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "grid NAME X1,Y1 X2,Y2 COLSxROWS [flipped], for example grid board 100,50 900,850 8x8; the corners are the grid's outer corners, a1 is the bottom-left cell (top-right when flipped), and its cells are then used as NAME:e4";
+    let error = || usage("grid", USAGE);
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (name, first, second, size, is_flipped) = match tokens.as_slice() {
+        [name, first, second, size] => (name, first, second, size, false),
+        [name, first, second, size, flipped] if flipped.eq_ignore_ascii_case("flipped") => {
+            (name, first, second, size, true)
+        }
+        _ => return Err(error()),
+    };
+    if !grid::is_grid_name(name) {
+        return Err(error());
+    }
+    let (Some(top_left), Some(bottom_right)) = (parse_point(first), parse_point(second)) else {
+        return Err(error());
+    };
+    if bottom_right.x <= top_left.x || bottom_right.y <= top_left.y {
+        return Err(error());
+    }
+    let (columns, rows) = size
+        .to_ascii_lowercase()
+        .split_once('x')
+        .map_or((None, None), |(columns, rows)| (columns.parse::<u32>().ok(), rows.parse::<u32>().ok()));
+    let side = 1..=grid::MAX_SIDE;
+    let (Some(columns), Some(rows)) =
+        (columns.filter(|value| side.contains(value)), rows.filter(|value| side.contains(value)))
+    else {
+        return Err(error());
+    };
+    Ok(Command::Grid {
+        name: (*name).to_ascii_lowercase(),
+        grid: grid::Grid { top_left, bottom_right, columns, rows, is_flipped },
+    })
+}
+
+fn parse_wait(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "wait until changed [X1,Y1,X2,Y2] [up to MS], wait until still [up to MS], or wait for \"TEXT\" [up to MS]; MS is at most 30000 and 5000 when left out";
+    let error = || usage("wait", USAGE);
+    // The text is cut out first, so its own words are never read as options.
+    let (head, text) = match rest.find(['"', '“']) {
+        Some(start) => {
+            let quote_length = rest[start..].chars().next().map_or(1, char::len_utf8);
+            let inside = &rest[start + quote_length..];
+            let end = inside.find(['"', '”']).ok_or_else(error)?;
+            let closing_length = inside[end..].chars().next().map_or(1, char::len_utf8);
+            let tail = &inside[end + closing_length..];
+            (format!("{} {}", &rest[..start], tail), Some(inside[..end].trim()))
+        }
+        None => (rest.to_owned(), None),
+    };
+    let lowered = head.to_ascii_lowercase();
+    let mut tokens: Vec<&str> = lowered.split_whitespace().collect();
+    let up_to_milliseconds = match tokens.as_slice() {
+        [.., "up", "to", amount] => {
+            let amount =
+                amount.parse::<u64>().ok().filter(|amount| (1..=MAX_WAIT_MILLISECONDS).contains(amount));
+            let amount = amount.ok_or_else(error)?;
+            tokens.truncate(tokens.len() - 3);
+            amount
+        }
+        _ => DEFAULT_WAIT_MILLISECONDS,
+    };
+    let condition = match (tokens.as_slice(), text) {
+        (["for"], Some(text)) => {
+            if text.is_empty()
+                || text.chars().count() > MAX_WAIT_TEXT_CHARS
+                || text.chars().any(char::is_control)
+            {
+                return Err(error());
+            }
+            WaitCondition::Text(text.to_owned())
+        }
+        (["until", "changed"], None) => WaitCondition::Changed { region: None },
+        (["until", "changed", corners], None) => match parse_numbers(corners).as_deref() {
+            Some([left, top, right, bottom])
+                if *left >= 0.0 && *top >= 0.0 && right > left && bottom > top =>
+            {
+                WaitCondition::Changed {
+                    region: Some((Point::new(*left, *top), Point::new(*right, *bottom))),
+                }
+            }
+            _ => return Err(error()),
+        },
+        (["until", "still"], None) => WaitCondition::Still,
+        _ => return Err(error()),
+    };
+    Ok(Command::Wait { condition, up_to_milliseconds })
 }
 
 fn parse_clear(rest: &str) -> Result<Command, ParseError> {
@@ -552,6 +761,225 @@ mod tests {
         matches!(parse_line(line), Err(ParseError::Usage { command: name, .. }) if name == command)
     }
 
+    fn wait(condition: WaitCondition, up_to_milliseconds: u64) -> Command {
+        Command::Wait { condition, up_to_milliseconds }
+    }
+
+    #[test]
+    fn wait_lines_name_what_they_wait_for_and_for_how_long() {
+        assert_eq!(parse("wait until changed"), wait(WaitCondition::Changed { region: None }, 5000));
+        assert_eq!(
+            parse("wait until changed 10,20,300,400 up to 3000"),
+            wait(
+                WaitCondition::Changed { region: Some((Point::new(10.0, 20.0), Point::new(300.0, 400.0))) },
+                3000
+            )
+        );
+        assert_eq!(parse("Wait Until Still up to 800"), wait(WaitCondition::Still, 800));
+        assert_eq!(parse("wait for \"Results\""), wait(WaitCondition::Text("Results".to_owned()), 5000));
+        assert_eq!(
+            parse("wait for “Up To Date” up to 30000"),
+            wait(WaitCondition::Text("Up To Date".to_owned()), 30000),
+            "words inside the text are not options, and curly quotes work"
+        );
+    }
+
+    #[test]
+    fn wait_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in [
+            "wait",
+            "wait until",
+            "wait until soon",
+            "wait until still 10,10,20,20",
+            "wait until changed 10,10,5,20",
+            "wait until changed 10,10,20",
+            "wait until changed up to 0",
+            "wait until changed up to 30001",
+            "wait until still up to",
+            "wait for Results",
+            "wait for \"\"",
+            "wait for \"unclosed",
+            "wait until \"Results\"",
+            "wait for \"a\" \"b\" extra",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+        let long = format!("wait for \"{}\"", "a".repeat(MAX_WAIT_TEXT_CHARS + 1));
+        assert!(is_usage_error(&long, "wait"));
+    }
+
+    fn text_wait(text: &str, up_to_milliseconds: u64) -> Command {
+        wait(WaitCondition::Text(text.to_owned()), up_to_milliseconds)
+    }
+
+    #[test]
+    fn wait_lines_ignore_the_case_of_every_word_but_keep_the_case_of_the_text() {
+        assert_eq!(parse("WAIT FOR \"X\" UP TO 10"), text_wait("X", 10));
+        assert_eq!(parse("Wait For \"Mixed Case\" Up To 7"), text_wait("Mixed Case", 7));
+        assert_eq!(
+            parse("WAIT UNTIL CHANGED 1,2,3,4 UP TO 9"),
+            wait(WaitCondition::Changed { region: Some((Point::new(1.0, 2.0), Point::new(3.0, 4.0))) }, 9)
+        );
+    }
+
+    #[test]
+    fn wait_lines_accept_tabs_and_extra_spaces_between_words() {
+        assert_eq!(parse("wait\tfor\t\"X\"\tup\tto\t10"), text_wait("X", 10));
+        assert_eq!(parse("   wait    until    still    up    to    20   "), wait(WaitCondition::Still, 20));
+        assert_eq!(
+            parse("wait  until \t changed  \t 1,2,3,4 \t"),
+            wait(WaitCondition::Changed { region: Some((Point::new(1.0, 2.0), Point::new(3.0, 4.0))) }, 5000)
+        );
+        assert_eq!(parse("wait for \"  padded  \""), text_wait("padded", 5000), "the text is trimmed");
+        assert_eq!(
+            parse("wait for \"two  spaces\""),
+            text_wait("two  spaces", 5000),
+            "inner spacing is kept"
+        );
+    }
+
+    #[test]
+    fn wait_regions_may_have_decimals_but_not_negatives_or_spaces_inside() {
+        assert_eq!(
+            parse("wait until changed 0.5,10.25,100.75,200.5"),
+            wait(
+                WaitCondition::Changed { region: Some((Point::new(0.5, 10.25), Point::new(100.75, 200.5))) },
+                5000
+            )
+        );
+        for line in [
+            "wait until changed -1,0,10,10",
+            "wait until changed 0,-1,10,10",
+            "wait until changed 0,0,-5,10",
+            "wait until changed -10,-10,-5,-5",
+            "wait until changed 1, 2, 3, 4",
+            "wait until changed 10,10,10,20",
+            "wait until changed 10,10,20,10",
+            "wait until changed a,b,c,d",
+            "wait until changed 1,2,3,4,5",
+            "wait until changed NaN,0,10,10",
+            "wait until changed 0,0,inf,10",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+    }
+
+    #[test]
+    fn wait_up_to_comes_last_so_it_before_the_region_is_refused() {
+        assert!(is_usage_error("wait until changed up to 100 10,10,20,20", "wait"));
+        assert!(is_usage_error("wait up to 100 until still", "wait"));
+        assert!(is_usage_error("wait until still up to 100 up to 200", "wait"));
+    }
+
+    #[test]
+    fn wait_amounts_stop_at_one_and_thirty_thousand_milliseconds() {
+        assert_eq!(parse("wait until still up to 1"), wait(WaitCondition::Still, 1));
+        assert_eq!(parse("wait until still up to 30000"), wait(WaitCondition::Still, 30000));
+        assert_eq!(
+            parse("wait until still up to 0030"),
+            wait(WaitCondition::Still, 30),
+            "leading zeros are fine"
+        );
+        for line in [
+            "wait until still up to 0",
+            "wait until still up to 30001",
+            "wait until still up to -5",
+            "wait until still up to 1.5",
+            "wait until still up to 1e3",
+            "wait until still up to soon",
+            "wait until still up to 5s",
+            "wait until still up to 99999999999999999999999",
+            "wait for \"x\" up to many",
+            "wait for \"x\" up to",
+            "wait for \"x\" up",
+            "wait for \"x\" to 10",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+    }
+
+    #[test]
+    fn wait_text_may_hold_options_words_and_apostrophes() {
+        assert_eq!(parse("wait for \"Wait up to 99\" up to 12"), text_wait("Wait up to 99", 12));
+        assert_eq!(parse("wait for \"until still\""), text_wait("until still", 5000));
+        assert_eq!(parse("wait for \"it\u{2019}s done\""), text_wait("it\u{2019}s done", 5000));
+        assert_eq!(parse("wait for \u{201c}it's done\u{201d}"), text_wait("it's done", 5000));
+        assert_eq!(
+            parse("wait for \"caf\u{e9} \u{65e5}\u{672c}\" up to 3"),
+            text_wait("caf\u{e9} \u{65e5}\u{672c}", 3)
+        );
+    }
+
+    #[test]
+    fn wait_text_with_a_quote_inside_ends_at_the_first_closing_quote() {
+        // Curly quotes inside curly quotes: the first closing quote ends the text, and what
+        // follows is left over, so the line is refused rather than read wrongly.
+        assert!(is_usage_error("wait for \u{201c}say \u{201c}hi\u{201d} now\u{201d}", "wait"));
+        // A straight quote inside curly quotes closes it too.
+        assert!(is_usage_error("wait for \u{201c}say \"hi\" now\u{201d}", "wait"));
+        // Mixed styles are paired loosely: opening curly, closing straight.
+        assert_eq!(parse("wait for \u{201c}Done\""), text_wait("Done", 5000));
+        // A different quote kind inside is plain text.
+        assert_eq!(parse("wait for \u{201c}say \u{201d}"), text_wait("say", 5000));
+        assert_eq!(parse("wait for \"a \u{201c} b\""), text_wait("a \u{201c} b", 5000));
+    }
+
+    #[test]
+    fn wait_text_stops_at_two_hundred_characters() {
+        let exactly = "a".repeat(MAX_WAIT_TEXT_CHARS);
+        assert_eq!(MAX_WAIT_TEXT_CHARS, 200);
+        assert_eq!(parse(&format!("wait for \"{exactly}\"")), text_wait(&exactly, 5000));
+        let wide = "\u{e9}".repeat(MAX_WAIT_TEXT_CHARS);
+        assert_eq!(
+            parse(&format!("wait for \"{wide}\" up to 5")),
+            text_wait(&wide, 5),
+            "counted in characters"
+        );
+        assert!(is_usage_error(&format!("wait for \"{exactly}a\""), "wait"));
+        assert!(is_usage_error(&format!("wait for \"{wide}\u{e9}\""), "wait"));
+        let padded = format!("wait for \"  {exactly}  \"");
+        assert_eq!(parse(&padded), text_wait(&exactly, 5000), "padding does not count");
+    }
+
+    #[test]
+    fn wait_text_is_refused_when_blank_or_holding_control_characters() {
+        for line in [
+            "wait for \" \"",
+            "wait for \"     \"",
+            "wait for \"\t\"",
+            "wait for \u{201c} \u{201d}",
+            "wait for \"a\u{7}b\"",
+            "wait for \"a\tb\"",
+            "wait for \"a\rb\"",
+            "wait for \"a\u{0}b\"",
+            "wait for \"a\u{1b}[31mb\"",
+            "wait for \"a\u{85}b\"",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line:?}");
+        }
+        assert_eq!(
+            parse("wait for \"a\u{a0}b\""),
+            text_wait("a\u{a0}b", 5000),
+            "a no-break space is not a control"
+        );
+    }
+
+    #[test]
+    fn wait_lines_in_a_batch_report_their_line_number() {
+        let commands = parse_batch("click 1,1\n\nwait for \"X\" up to 10\nwait until still\n")
+            .unwrap_or_else(|error| panic!("should parse: {error}"));
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[1], text_wait("X", 10));
+        assert_eq!(commands[2], wait(WaitCondition::Still, 5000));
+        let error =
+            parse_batch("wait until still\nwait for \"X\" up to 0").expect_err("a zero time-out is refused");
+        assert!(
+            matches!(&error, ParseError::Batch { line: 2, source } if matches!(**source, ParseError::Usage { .. })),
+            "{error}"
+        );
+        assert!(parse_batch("wait for \"a\nb\"").is_err(), "text cannot span lines");
+    }
+
     #[test]
     fn parses_absolute_and_relative_moves() {
         assert_eq!(
@@ -628,6 +1056,11 @@ mod tests {
             "click 10,20 on the button",
             "click sideways on the button",
             "click on a\u{7}b",
+            "click on 640,400",
+            "click right on 640, 400",
+            "move on 10,20",
+            "drag on 10,20; 30,40",
+            "drag on the file; 30,40",
             "move on",
             "move 10,20 on the button",
             "move on a; b",
@@ -815,6 +1248,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_window_commands() {
+        use crate::WindowAction;
+        let cases = [
+            ("window left", WindowAction::Left),
+            ("window right", WindowAction::Right),
+            ("window maximize", WindowAction::Maximize),
+            ("WINDOW Maximise", WindowAction::Maximize),
+            ("window minimize", WindowAction::Minimize),
+            ("window  minimise ", WindowAction::Minimize),
+            ("window close", WindowAction::Close),
+        ];
+        for (line, action) in cases {
+            assert_eq!(parse(line), Command::Window(action), "{line}");
+        }
+    }
+
+    #[test]
+    fn rejects_window_commands_that_name_no_known_action() {
+        for line in ["window", "window up", "window left right", "window close Safari", "window 100,100"] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn window_commands_accept_tabs_and_reject_look_alikes_and_trailing_text() {
+        use crate::WindowAction;
+        assert_eq!(parse("window\tleft"), Command::Window(WindowAction::Left));
+        assert_eq!(parse("window\u{a0}left"), Command::Window(WindowAction::Left));
+        assert_eq!(parse("window \t close\t"), Command::Window(WindowAction::Close));
+        let rejected = [
+            "window l\u{435}ft",
+            "window left\u{200b}",
+            "window left.",
+            "window left, close",
+            "window max imize",
+            "windowleft",
+            "window \u{ff4c}\u{ff45}\u{ff46}\u{ff54}",
+        ];
+        for line in rejected {
+            assert!(parse_line(line).is_err(), "{line:?}");
+        }
+        let long = format!("window {}", "left ".repeat(20_000));
+        assert!(parse_line(&long).is_err());
+    }
+
+    #[test]
     fn parses_rows_of_keys_with_a_repeat_count() {
         let chord = |text: &str| KeyChord::parse(text).expect("a chord");
         assert_eq!(parse("press down"), Command::Press(chord("down")));
@@ -830,6 +1309,18 @@ mod tests {
             parse("press cmd+z cmd+shift+z"),
             Command::Keys { chords: vec![chord("cmd+z"), chord("cmd+shift+z")], times: 1 }
         );
+        // A digit after a named key is a count missing its x, and is refused.
+        for line in ["press down 3", "press cmd+z 2", "press down left 4"] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+        // Digits alone, or after single characters, are keys.
+        assert_eq!(parse("press 3"), Command::Press(chord("3")));
+        assert_eq!(
+            parse("press 1 2 3"),
+            Command::Keys { chords: vec![chord("1"), chord("2"), chord("3")], times: 1 }
+        );
+        assert_eq!(parse("press a 3"), Command::Keys { chords: vec![chord("a"), chord("3")], times: 1 });
+        assert!(parse_line("press down 3 x2").is_err(), "a count missing its x, then a real one");
         // The key x followed by a count: x, three times.
         assert_eq!(parse("press x x3"), Command::Keys { chords: vec![chord("x")], times: 3 });
         assert_eq!(parse("press down x100"), Command::Keys { chords: vec![chord("down")], times: 100 });
@@ -884,11 +1375,8 @@ mod tests {
         ] {
             assert!(is_usage_error(bad, "press"), "accepted: {bad}");
         }
-        // A space after the x makes the x and the 3 two keys, not a count.
-        assert_eq!(
-            parse("press down x 3"),
-            Command::Keys { chords: vec![chord("down"), chord("x"), chord("3")], times: 1 }
-        );
+        // A space after the x is a count written wrong, and is refused rather than typed.
+        assert!(is_usage_error("press down x 3", "press"));
         // A count with nothing to repeat is not a key press.
         assert!(is_usage_error("press x10", "press"));
         assert!(is_usage_error("press X1", "press"));
@@ -926,6 +1414,9 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("read"), Command::Read);
+        assert_eq!(parse("READ"), Command::Read);
+        assert!(is_usage_error("read the page", "read"));
         assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
         assert!(is_usage_error("zoom", "zoom"));
         assert!(is_usage_error("zoom -5,10", "zoom"));
@@ -1176,6 +1667,12 @@ mod tests {
             "click on \u{0}".to_owned(),
             "click on ".to_owned() + &"é".repeat(5_000),
             "drag on ".to_owned() + &"a;".repeat(10_000),
+            "window".to_owned(),
+            "window \u{0}".to_owned(),
+            "window l\u{435}ft".to_owned(),
+            "window İ".to_owned(),
+            "window ".to_owned() + &"left ".repeat(20_000),
+            "window ".to_owned() + &"é".repeat(100_000),
             long_line,
             many_points,
             "a".repeat(100_000),
@@ -1325,5 +1822,285 @@ mod tests {
     #[test]
     fn zoom_treats_a_negative_zero_as_zero() {
         assert_eq!(parse("zoom -0,0"), Command::Zoom(Point::new(0.0, 0.0)));
+    }
+
+    #[test]
+    fn find_rejects_empty_excess_or_coordinate_targets() {
+        let nine: Vec<_> = (0..=MAX_TARGETS).map(|index| format!("t{index}")).collect();
+        for bad in ["find ;;;", "find 640,400", "find ok; 640, 400", &format!("find {}", nine.join("; "))] {
+            assert!(is_usage_error(bad, "find"), "{bad}");
+        }
+        let eight: Vec<_> = (0..MAX_TARGETS).map(|index| format!("t{index}")).collect();
+        assert!(parse_line(&format!("find {}", eight.join("; "))).is_ok());
+    }
+
+    fn element(number: usize, action: ElementAction) -> Command {
+        Command::Element { number, action }
+    }
+
+    #[test]
+    fn press_with_a_hash_clicks_a_numbered_control() {
+        assert_eq!(parse("press #3"), element(3, ElementAction::Press));
+        assert_eq!(parse("press #1"), element(1, ElementAction::Press));
+        assert_eq!(parse("press #9999"), element(9999, ElementAction::Press));
+        assert_eq!(parse("  PRESS #3  "), element(3, ElementAction::Press));
+    }
+
+    #[test]
+    fn press_with_a_bad_control_number_says_how_to_write_it() {
+        for line in ["press #0", "press #10000", "press #3 extra", "press #3x"] {
+            assert!(is_usage_error(line, "press"), "{line}: {:?}", parse_line(line));
+        }
+    }
+
+    fn grid_command(name: &str, columns: u32, rows: u32, is_flipped: bool) -> Command {
+        Command::Grid {
+            name: name.to_owned(),
+            grid: grid::Grid {
+                top_left: Point::new(100.0, 50.0),
+                bottom_right: Point::new(900.0, 850.0),
+                columns,
+                rows,
+                is_flipped,
+            },
+        }
+    }
+
+    #[test]
+    fn press_hash_without_a_number_is_the_hash_key() {
+        assert!(matches!(parse("press #"), Command::Press(_)), "{:?}", parse_line("press #"));
+        assert!(!matches!(parse_line("press # x3"), Ok(Command::Element { .. })));
+        assert!(!matches!(parse_line("press #a"), Ok(Command::Element { .. })));
+    }
+
+    #[test]
+    fn press_without_a_hash_is_still_a_key_press() {
+        assert!(matches!(parse("press return"), Command::Press(_)), "{:?}", parse("press return"));
+        assert!(matches!(parse("press cmd+z"), Command::Press(_)));
+    }
+
+    #[test]
+    fn fill_keeps_the_text_as_written() {
+        assert_eq!(parse("fill #2 hello world"), element(2, ElementAction::Fill("hello world".to_owned())));
+        assert_eq!(parse("fill #2 a  b "), element(2, ElementAction::Fill("a  b ".to_owned())));
+    }
+
+    #[test]
+    fn fill_keeps_a_leading_space_after_the_one_separator() {
+        assert_eq!(parse("fill #2  two spaces"), element(2, ElementAction::Fill(" two spaces".to_owned())));
+    }
+
+    #[test]
+    fn fill_drops_only_a_line_ending() {
+        assert_eq!(parse("fill #2 hi\r\n"), element(2, ElementAction::Fill("hi".to_owned())));
+    }
+
+    #[test]
+    fn fill_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in [
+            "fill",
+            "fill #2",
+            "fill #2 ",
+            "fill #2    ",
+            "fill 2 x",
+            "fill #2x",
+            "fill #0 x",
+            "fill #10000 x",
+            "fill # x",
+        ] {
+            assert!(is_usage_error(line, "fill"), "{line}: {:?}", parse_line(line));
+        }
+    }
+
+    #[test]
+    fn fill_refuses_control_characters_in_the_text() {
+        for line in ["fill #2 a\tb", "fill #2 a\nb", "fill #2 a\u{7}b", "fill #2 a\u{1b}[0m"] {
+            assert!(is_usage_error(line, "fill"), "{line:?}: {:?}", parse_line(line));
+        }
+    }
+
+    #[test]
+    fn grid_lines_name_the_corners_the_size_and_the_side() {
+        assert_eq!(parse("grid board 100,50 900,850 8x8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid board 100,50 900,850 8x8 flipped"), grid_command("board", 8, 8, true));
+        assert_eq!(parse("grid board 100,50 900,850 8x8 FLIPPED"), grid_command("board", 8, 8, true));
+        assert_eq!(parse("grid board 100,50 900,850 8X8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid board 100,50 900,850 4x3"), grid_command("board", 4, 3, false));
+        assert_eq!(parse("  grid   board  100,50   900,850   8x8  "), grid_command("board", 8, 8, false));
+    }
+
+    #[test]
+    fn grid_sizes_run_from_one_by_one_to_twenty_six_by_twenty_six() {
+        assert_eq!(parse("grid g 100,50 900,850 1x1"), grid_command("g", 1, 1, false));
+        assert_eq!(parse("grid g 100,50 900,850 26x26"), grid_command("g", 26, 26, false));
+        assert_eq!(parse("grid g 100,50 900,850 26x1"), grid_command("g", 26, 1, false));
+    }
+
+    #[test]
+    fn grid_names_are_lowercased() {
+        assert_eq!(parse("grid BoArD 100,50 900,850 8x8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid Tiles_2 100,50 900,850 8x8"), grid_command("tiles_2", 8, 8, false));
+    }
+
+    #[test]
+    fn bad_grid_lines_give_a_usage_error() {
+        let bad = [
+            "grid",
+            "grid board",
+            "grid board 100,50 900,850",
+            "grid board 100,50 900,850 0x8",
+            "grid board 100,50 900,850 8x0",
+            "grid board 100,50 900,850 27x1",
+            "grid board 100,50 900,850 1x27",
+            "grid board 100,50 900,850 8x",
+            "grid board 100,50 900,850 x8",
+            "grid board 100,50 900,850 x",
+            "grid board 100,50 900,850 8",
+            "grid board 100,50 900,850 8x8x8",
+            "grid board 100,50 900,850 -8x8",
+            "grid board 100,50 900,850 8.5x8",
+            "grid board 900,850 100,50 8x8",
+            "grid board 900,50 100,850 8x8",
+            "grid board 100,850 900,50 8x8",
+            "grid board 100,50 100,850 8x8",
+            "grid board 100,50 900,50 8x8",
+            "grid board 100,50 100,50 8x8",
+            "grid board -1,50 900,850 8x8",
+            "grid board 100,-50 900,850 8x8",
+            "grid board 100,50 -900,850 8x8",
+            "grid board NaN,50 900,850 8x8",
+            "grid board 100,50 900,NaN 8x8",
+            "grid board inf,50 900,850 8x8",
+            "grid board 100,50 900,850,1 8x8",
+            "grid board 100 900,850 8x8",
+            "grid 2board 100,50 900,850 8x8",
+            "grid bo-ard 100,50 900,850 8x8",
+            "grid boa:rd 100,50 900,850 8x8",
+            "grid abcdefghijklmnopq 100,50 900,850 8x8",
+            "grid board 100,50 900,850 8x8 sideways",
+            "grid board 100,50 900,850 8x8 flipped extra",
+            "grid board 100,50 900,850 flipped 8x8",
+            "grid board 100,50 900,850 flipped",
+        ];
+        for line in bad {
+            assert!(is_usage_error(line, "grid"), "`{line}` should be a grid usage error");
+        }
+    }
+
+    #[test]
+    fn fill_text_may_be_exactly_two_thousand_characters_but_not_more() {
+        let at_limit = "x".repeat(MAX_ELEMENT_TEXT_CHARS);
+        assert_eq!(parse(&format!("fill #2 {at_limit}")), element(2, ElementAction::Fill(at_limit)));
+        assert!(is_usage_error(&format!("fill #2 {}", "x".repeat(MAX_ELEMENT_TEXT_CHARS + 1)), "fill"));
+    }
+
+    #[test]
+    fn fill_text_is_counted_in_characters_not_bytes() {
+        let at_limit = "\u{e9}".repeat(MAX_ELEMENT_TEXT_CHARS);
+        assert_eq!(parse(&format!("fill #2 {at_limit}")), element(2, ElementAction::Fill(at_limit)));
+        assert!(is_usage_error(
+            &format!("fill #2 {}", "\u{1f600}".repeat(MAX_ELEMENT_TEXT_CHARS + 1)),
+            "fill"
+        ));
+        assert_eq!(
+            parse("fill #2 caf\u{e9} \u{1f600}"),
+            element(2, ElementAction::Fill("caf\u{e9} \u{1f600}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_verb_of_fill_and_pick_may_be_in_any_case() {
+        assert_eq!(parse("Fill #1 a"), element(1, ElementAction::Fill("a".to_owned())));
+        assert_eq!(parse("FILL #1 a"), element(1, ElementAction::Fill("a".to_owned())));
+        assert_eq!(parse("PICK #1 a"), element(1, ElementAction::Pick("a".to_owned())));
+    }
+
+    #[test]
+    fn pick_trims_the_option() {
+        assert_eq!(
+            parse("pick #4 United Kingdom"),
+            element(4, ElementAction::Pick("United Kingdom".to_owned()))
+        );
+        assert_eq!(parse("pick #4    Spain   "), element(4, ElementAction::Pick("Spain".to_owned())));
+    }
+
+    #[test]
+    fn pick_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in ["pick", "pick #4", "pick #4   ", "pick 4 x", "pick #4x", "pick #0 x", "pick #4 a\tb"] {
+            assert!(is_usage_error(line, "pick"), "{line:?}: {:?}", parse_line(line));
+        }
+        assert!(is_usage_error(&format!("pick #4 {}", "x".repeat(MAX_ELEMENT_TEXT_CHARS + 1)), "pick"));
+    }
+
+    #[test]
+    fn a_grid_name_of_sixteen_letters_is_the_longest() {
+        assert_eq!(
+            parse("grid abcdefghijklmnop 100,50 900,850 8x8"),
+            grid_command("abcdefghijklmnop", 8, 8, false)
+        );
+    }
+
+    #[test]
+    fn open_with_an_address_gives_an_open_address_command() {
+        assert_eq!(
+            parse("open https://duckduckgo.com"),
+            Command::OpenAddress("https://duckduckgo.com".to_owned())
+        );
+        assert_eq!(parse("open http://a.com/x?y=1"), Command::OpenAddress("http://a.com/x?y=1".to_owned()));
+    }
+
+    #[test]
+    fn open_address_ignores_the_case_of_the_verb_and_scheme() {
+        assert_eq!(parse("OPEN HTTPS://X.COM"), Command::OpenAddress("https://X.COM".to_owned()));
+        assert_eq!(parse("  open   hTTp://x.com  "), Command::OpenAddress("http://x.com".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_bad_address_is_a_usage_error_that_mentions_https() {
+        for line in [
+            "open https://bad host",
+            "open https://",
+            "open http://user@x.com",
+            "open https://x.com\\y",
+            "open HTTP://[::1]/",
+        ] {
+            match parse_line(line) {
+                Err(ParseError::Usage { command: "open", usage }) => {
+                    assert!(usage.contains("https"), "{line}: {usage}");
+                }
+                other => panic!("`{line}` should be an open usage error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_with_an_app_name_is_still_an_app() {
+        assert_eq!(parse("open Safari"), Command::Open("Safari".to_owned()));
+        assert_eq!(parse("open httpserver"), Command::Open("httpserver".to_owned()));
+        assert_eq!(parse("open http"), Command::Open("http".to_owned()));
+        assert_eq!(parse("open https"), Command::Open("https".to_owned()));
+        assert_eq!(parse("open Http Client"), Command::Open("Http Client".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_scheme_but_no_slashes_is_a_usage_error() {
+        // The name rules refuse a colon, so a short `http:` is not an app.
+        for line in ["open http:", "open https:", "open https:/x.com", "open https:x.com"] {
+            assert!(is_usage_error(line, "open"), "{line}");
+        }
+    }
+
+    #[test]
+    fn open_does_not_split_a_multibyte_character_while_looking_for_a_scheme() {
+        assert_eq!(
+            parse("open \u{c9}\u{c9}\u{c9}\u{c9}\u{c9}"),
+            Command::Open("\u{c9}\u{c9}\u{c9}\u{c9}\u{c9}".to_owned())
+        );
+        assert!(is_usage_error("open https://\u{e9}.com", "open"));
+    }
+
+    #[test]
+    fn open_with_no_argument_is_a_usage_error() {
+        assert!(is_usage_error("open", "open"));
     }
 }

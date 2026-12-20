@@ -16,6 +16,8 @@ mod doctor_linux;
 mod gate;
 #[cfg(target_os = "linux")]
 mod input_linux;
+#[cfg(target_os = "macos")]
+mod key_store;
 #[cfg(target_os = "linux")]
 mod launcher_linux;
 #[cfg(target_os = "linux")]
@@ -28,6 +30,7 @@ mod linux_opencode;
 mod linux_voice;
 #[cfg(target_os = "macos")]
 mod live;
+mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -35,15 +38,22 @@ mod secrets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session_log;
 #[cfg(target_os = "macos")]
+mod setup;
+#[cfg(target_os = "macos")]
 mod status_item;
+mod task_words;
+mod toolbox;
+mod waiting;
 
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(name = "openskydrive", version, about)]
 struct Cli {
+    /// With no subcommand the app sets up what is missing and starts a session, which is
+    /// what happens when it is opened from Finder.
     #[command(subcommand)]
-    command: CliCommand,
+    command: Option<CliCommand>,
     /// Set by `scripts/osd`: the directory relative paths in the arguments are resolved
     /// against. An app started through Launch Services runs in `/`.
     #[arg(long, global = true, hide = true)]
@@ -90,13 +100,34 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(StartOptions),
-    /// Check audio devices and echo-cancellation availability.
+    /// Ask for the API key again and check the permissions, then start a session.
+    Setup,
+    /// Shows why a session opened from Finder ended; started by that session as it ends.
+    #[command(hide = true)]
+    FailureDialog {
+        /// Why the session ended.
+        reason: String,
+    },
+    /// What opening the app from Finder does, with the options of `start`.
+    #[command(hide = true)]
+    Open(Box<OpenOptions>),
+    /// Play a short test sound and report how well echo cancellation works here.
     AudioCheck,
     /// Show the agent cursor in every mood. Nothing is clicked or typed.
     CursorDemo {
         /// Also write one PNG of the overlay per mood into this folder.
         #[arg(long)]
         snapshots: Option<std::path::PathBuf>,
+        /// Play the longer tour of every motion and mood, each named on screen.
+        #[arg(long, conflicts_with = "idle")]
+        tour: bool,
+        /// Record the tour as timed frames of the overlay alone (no screen content) in this
+        /// folder, with a frame list for ffmpeg's concat demuxer.
+        #[arg(long, requires = "tour", conflicts_with = "idle")]
+        frames: Option<std::path::PathBuf>,
+        /// Only hold the cursor at rest for this many seconds, for measuring its idle cost.
+        #[arg(long, value_name = "SECONDS")]
+        idle: Option<u64>,
     },
     /// Print the record of the latest live session.
     Logs {
@@ -145,6 +176,24 @@ struct CredentialOptions {
     account: String,
 }
 
+/// The keychain item `start` reads when none is named.
+const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
+/// The account of that item.
+const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
+
+/// Options for opening the app the way a person does: set up what is missing, then start.
+#[derive(Debug, clap::Args)]
+struct OpenOptions {
+    #[command(flatten)]
+    start: StartOptions,
+    /// Ask for the API key even when one is stored.
+    #[arg(long, hide = true)]
+    ask_for_key: bool,
+    /// Set when the app reopens itself during setup: the closing dialog is still owed.
+    #[arg(long, hide = true)]
+    after_setup: bool,
+}
+
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
@@ -158,11 +207,11 @@ struct StartOptions {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
-    /// Credential-store service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
-    #[arg(long, default_value = "openskydrive.openai")]
+    /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
+    #[arg(long, default_value = DEFAULT_KEYCHAIN_SERVICE)]
     keychain_service: String,
-    /// Credential-store account that holds the OpenAI API key.
-    #[arg(long, default_value = "default")]
+    /// Keychain account that holds the OpenAI API key.
+    #[arg(long, default_value = DEFAULT_KEYCHAIN_ACCOUNT)]
     keychain_account: String,
     /// Send this text as the first request instead of waiting for speech.
     #[arg(long)]
@@ -215,10 +264,31 @@ struct StartOptions {
     #[cfg(target_os = "macos")]
     #[arg(long)]
     no_cursor: bool,
+    /// Do not ask GitHub at start whether a newer version exists.
+    #[arg(long)]
+    no_update_check: bool,
+    /// Sleep until the wake phrase is heard. While asleep the microphone is heard only on
+    /// this Mac and nothing is sent; it sleeps again after a quiet spell or "go to sleep".
+    /// Needs the Speech Recognition permission and Dictation turned on (System Settings >
+    /// Keyboard).
+    #[arg(long)]
+    wake_word: bool,
+    /// The phrase that wakes it with --wake-word: two to four words.
+    #[arg(long, default_value = "hey sky", requires = "wake_word")]
+    wake_phrase: String,
+    /// With --wake-word, holding the right Option key on its own also wakes it. Off by
+    /// default: right Option is AltGr on many keyboards.
+    #[arg(long, requires = "wake_word")]
+    talk_key: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[cfg(target_os = "macos")]
     #[arg(long)]
     no_echo_cancellation: bool,
+    /// A JSON file naming MCP servers to start, such as a Playwright browser, and which of
+    /// their tools the model may use (its full path). Off unless given; see
+    /// `examples/mcp-playwright.json` in the repository.
+    #[arg(long)]
+    mcp_config: Option<std::path::PathBuf>,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
@@ -254,7 +324,13 @@ fn main() -> anyhow::Result<()> {
     // the caller's folder would make every system library that asks for the current folder
     // wait on a privacy prompt when that folder is protected (Documents, Desktop, ...).
     let base = cli.working_dir.as_deref();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return setup::launch(default_open_options(false));
+    };
+    match command {
+        CliCommand::Setup => setup::launch(default_open_options(true)),
+        CliCommand::Open(options) => setup::launch(*options),
+        CliCommand::FailureDialog { reason } => setup::show_failure_dialog(&reason),
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
@@ -264,14 +340,32 @@ fn main() -> anyhow::Result<()> {
         CliCommand::Start(options) => live::run(options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
-        CliCommand::CursorDemo { snapshots } => {
-            cursor_demo::run(snapshots.map(|folder| resolve(base, &folder)))
+        CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
+            cursor_demo::run(cursor_demo::DemoOptions {
+                snapshots: snapshots.map(|folder| resolve(base, &folder)),
+                is_tour: tour,
+                frames: frames.map(|folder| resolve(base, &folder)),
+                idle_seconds: idle,
+            })
         }
         CliCommand::Run(mut options) => {
             options.snapshot = options.snapshot.map(|path| resolve(base, &path));
             runner::run(options)
         }
     }
+}
+
+/// The options of opening the app with nothing said.
+#[cfg(target_os = "macos")]
+fn default_open_options(should_ask_for_key: bool) -> OpenOptions {
+    #[derive(Parser)]
+    struct Defaults {
+        #[command(flatten)]
+        options: OpenOptions,
+    }
+    let mut options = Defaults::parse_from(["openskydrive"]).options;
+    options.ask_for_key = should_ask_for_key;
+    options
 }
 
 /// Writes `text` to standard output. A closed pipe is not an error worth reporting.
@@ -335,12 +429,12 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let base = cli.working_dir.as_deref();
     match cli.command {
-        CliCommand::Doctor { request } => return doctor_linux::report(request),
-        CliCommand::Logs { path, list } => return show_logs(path, list),
-        CliCommand::Capture { path, max_width } => {
+        Some(CliCommand::Doctor { request }) => return doctor_linux::report(request),
+        Some(CliCommand::Logs { path, list }) => return show_logs(path, list),
+        Some(CliCommand::Capture { path, max_width }) => {
             return capture_once(&resolve(base, &path), max_width);
         }
-        CliCommand::Inspect => {
+        Some(CliCommand::Inspect) => {
             let snapshot = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()?
@@ -359,14 +453,14 @@ fn main() -> anyhow::Result<()> {
             ));
             return Ok(());
         }
-        CliCommand::AudioCheck => return audio_check_linux::run(),
-        CliCommand::Launch { app } => {
+        Some(CliCommand::AudioCheck) => return audio_check_linux::run(),
+        Some(CliCommand::Launch { app }) => {
             let app = launcher_linux::launch_by_name(&app)?;
             print_stdout(&format!("Launched {app}.\n"));
             return Ok(());
         }
-        CliCommand::Start(options) => return linux_live::run(options),
-        CliCommand::Credentials { command } => {
+        Some(CliCommand::Start(options)) => return linux_live::run(options),
+        Some(CliCommand::Credentials { command }) => {
             return match command {
                 CredentialCommand::Set(options) => {
                     let value = rpassword::prompt_password("OpenAI API key: ")
@@ -473,17 +567,168 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn start_shows_the_cursor_unless_told_not_to() {
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start"]) else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
             panic!("start should parse");
         };
         assert!(!options.no_cursor);
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start", "--no-cursor"]) else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start", "--no-cursor"])
+        else {
             panic!("start --no-cursor should parse");
         };
         assert!(options.no_cursor);
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn no_subcommand_is_allowed_and_means_open_like_an_app() {
+        assert!(matches!(parse_cli(&[]), Ok(Cli { command: None, .. })));
+        assert!(matches!(parse_cli(&["setup"]), Ok(Cli { command: Some(CliCommand::Setup), .. })));
+    }
+
+    #[test]
+    fn global_flags_work_with_no_subcommand() {
+        let parsed = parse_cli(&["--working-dir", "/work", "--launch-id", "abc"]);
+        let Ok(Cli { command: None, working_dir, launch_id, .. }) = parsed else {
+            panic!("global flags alone should parse");
+        };
+        assert_eq!(working_dir.as_deref(), Some(std::path::Path::new("/work")));
+        assert_eq!(launch_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn an_unknown_subcommand_is_still_an_error() {
+        assert!(parse_cli(&["bogus"]).is_err());
+        assert!(parse_cli(&["setup", "extra"]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_start_options_match_a_bare_start() {
+        let Ok(Cli { command: Some(CliCommand::Start(start)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert_eq!(format!("{:?}", default_open_options(false).start), format!("{start:?}"));
+        assert!(default_open_options(true).ask_for_key);
+        assert!(!default_open_options(false).after_setup);
+    }
+
+    #[test]
+    fn start_looks_for_a_newer_version_unless_told_not_to() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.no_update_check);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--no-update-check"])
+        else {
+            panic!("start --no-update-check should parse");
+        };
+        assert!(options.no_update_check);
+    }
+
+    #[test]
+    fn the_wake_word_is_off_unless_asked_for() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.wake_word);
+        assert_eq!(options.wake_phrase, "hey sky");
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", "hello computer"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("--wake-word with a phrase should parse");
+        };
+        assert!(options.wake_word);
+        assert_eq!(options.wake_phrase, "hello computer");
+    }
+
+    #[test]
+    fn the_talk_key_is_off_unless_asked_for_and_needs_the_wake_word() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start", "--wake-word"])
+        else {
+            panic!("--wake-word should parse");
+        };
+        assert!(!options.talk_key);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--wake-word", "--talk-key"])
+        else {
+            panic!("--talk-key with --wake-word should parse");
+        };
+        assert!(options.talk_key);
+        assert!(parse_cli(&["start", "--talk-key"]).is_err());
+    }
+
+    #[test]
+    fn the_failure_dialog_takes_its_reason_as_one_argument() {
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "the service closed the connection"])
+        else {
+            panic!("failure-dialog should parse");
+        };
+        assert_eq!(reason, "the service closed the connection");
+        assert!(parse_cli(&["failure-dialog"]).is_err());
+        // Passed after `--`, a reason that looks like an option is still the reason.
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "--", "--odd reason"])
+        else {
+            panic!("a reason after -- should parse");
+        };
+        assert_eq!(reason, "--odd reason");
+    }
+
+    #[test]
+    fn a_wake_phrase_without_the_wake_word_is_an_error() {
+        assert!(parse_cli(&["start", "--wake-phrase", "hello computer"]).is_err());
+    }
+
+    #[test]
+    fn an_empty_wake_phrase_parses_and_is_left_for_the_run_to_refuse() {
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", ""]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("an empty phrase should parse");
+        };
+        assert_eq!(options.wake_phrase, "");
+    }
+
+    #[test]
+    fn a_very_long_wake_phrase_parses_unchanged() {
+        let phrase = "word ".repeat(10_000);
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", &phrase]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("a long phrase should parse");
+        };
+        assert_eq!(options.wake_phrase, phrase);
+    }
+
+    #[test]
+    fn the_wake_word_with_no_audio_parses_and_is_left_for_the_run_to_refuse() {
+        let parsed = parse_cli(&["start", "--wake-word", "--no-audio"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("the flags should parse");
+        };
+        assert!(options.wake_word && options.no_audio);
+    }
+
+    #[test]
+    fn the_wake_phrase_may_come_before_the_wake_word_and_use_an_equals_sign() {
+        let parsed = parse_cli(&["start", "--wake-phrase=hello computer", "--wake-word"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("order should not matter");
+        };
+        assert_eq!(options.wake_phrase, "hello computer");
+    }
+
+    #[test]
+    fn the_wake_word_flag_takes_no_value_and_the_phrase_needs_one() {
+        assert!(parse_cli(&["start", "--wake-word=yes"]).is_err());
+        assert!(parse_cli(&["start", "--wake-word", "--wake-phrase"]).is_err());
+    }
+
+    #[test]
+    fn the_update_check_flag_takes_no_value() {
+        assert!(parse_cli(&["start", "--no-update-check=yes"]).is_err());
+        assert!(parse_cli(&["start", "--no-update-check", "yes"]).is_err());
+    }
+
     #[test]
     fn the_cursor_flag_takes_no_value() {
         assert!(parse_cli(&["start", "--no-cursor=yes"]).is_err());
@@ -493,12 +738,12 @@ mod tests {
     fn cursor_demo_parses_with_and_without_a_snapshot_folder() {
         assert!(matches!(
             parse_cli(&["cursor-demo"]),
-            Ok(Cli { command: CliCommand::CursorDemo { snapshots: None }, .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: None, tour: false, .. }), .. })
         ));
         let parsed = parse_cli(&["cursor-demo", "--snapshots", "out/pngs"]);
         assert!(matches!(
             parsed,
-            Ok(Cli { command: CliCommand::CursorDemo { snapshots: Some(ref folder) }, .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: Some(ref folder), .. }), .. })
                 if folder == std::path::Path::new("out/pngs")
         ));
     }
@@ -514,7 +759,7 @@ mod tests {
     fn linux_doctor_accepts_the_non_interactive_request_flag() {
         assert!(matches!(
             parse_cli(&["doctor", "--request"]),
-            Ok(Cli { command: CliCommand::Doctor { request: true }, .. })
+            Ok(Cli { command: Some(CliCommand::Doctor { request: true }), .. })
         ));
     }
 
@@ -523,7 +768,7 @@ mod tests {
     fn opencode_start_accepts_text_and_an_optional_portal_input_flag() {
         let parsed =
             parse_cli(&["start", "--opencode", "--no-audio", "--say", "Open Chrome", "--portal-input"]);
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
             panic!("OpenCode text session should parse");
         };
         assert!(options.opencode);
@@ -536,7 +781,7 @@ mod tests {
     #[test]
     fn opencode_start_defaults_to_voice_mode() {
         let parsed = parse_cli(&["start", "--opencode", "--portal-input"]);
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
             panic!("OpenCode voice session should parse");
         };
         assert!(options.opencode);
@@ -548,11 +793,64 @@ mod tests {
     #[test]
     fn codex_start_accepts_voice_mode_and_conflicts_with_opencode() {
         let parsed = parse_cli(&["start", "--codex", "--portal-input"]);
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parsed else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
             panic!("Codex voice session should parse");
         };
         assert!(options.codex);
         assert!(!options.no_audio);
         assert!(parse_cli(&["start", "--codex", "--opencode"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_takes_a_tour_with_frames_or_an_idle_time() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--tour", "--frames", "out/frames"]),
+            Ok(Cli {
+                command: Some(CliCommand::CursorDemo { tour: true, frames: Some(_), idle: None, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--idle", "30"]),
+            Ok(Cli { command: Some(CliCommand::CursorDemo { tour: false, idle: Some(30), .. }), .. })
+        ));
+        // Frames are only recorded on the tour, and a tour is not an idle wait.
+        assert!(parse_cli(&["cursor-demo", "--frames", "out"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--tour", "--idle", "5"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle", "soon"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_idle_accepts_zero_and_rejects_negative_or_missing_values() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--idle", "0"]),
+            Ok(Cli { command: Some(CliCommand::CursorDemo { idle: Some(0), tour: false, .. }), .. })
+        ));
+        assert!(parse_cli(&["cursor-demo", "--idle", "-5"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle", "1.5"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_snapshots_and_tour_can_be_combined() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--snapshots", "out/pngs", "--tour"]),
+            Ok(Cli {
+                command: Some(CliCommand::CursorDemo {
+                    snapshots: Some(_),
+                    tour: true,
+                    frames: None,
+                    idle: None
+                }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cursor_demo_frames_needs_a_value_and_a_tour() {
+        assert!(parse_cli(&["cursor-demo", "--tour", "--frames"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--frames"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--frames", "out", "--idle", "3"]).is_err());
     }
 }

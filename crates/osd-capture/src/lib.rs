@@ -8,6 +8,8 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+use std::time::Duration;
+
 /// One picture of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -50,12 +52,22 @@ pub struct PixelLayout {
 /// the data.
 pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
     let PixelLayout { width, height, bytes_per_row, bytes_per_pixel } = layout;
-    let is_valid = width >= THUMBNAIL_COLUMNS
-        && height >= THUMBNAIL_ROWS
-        && bytes_per_pixel >= 1
-        && bytes_per_row >= width * bytes_per_pixel
-        && pixels.len() >= bytes_per_row * (height - 1) + width * bytes_per_pixel;
-    if !is_valid {
+    let Some(row_bytes) = width.checked_mul(bytes_per_pixel) else {
+        return Vec::new();
+    };
+    let Some(required) = height
+        .checked_sub(1)
+        .and_then(|rows| bytes_per_row.checked_mul(rows))
+        .and_then(|prior| prior.checked_add(row_bytes))
+    else {
+        return Vec::new();
+    };
+    if width < THUMBNAIL_COLUMNS
+        || height < THUMBNAIL_ROWS
+        || bytes_per_pixel == 0
+        || bytes_per_row < row_bytes
+        || pixels.len() < required
+    {
         return Vec::new();
     }
     let colour_bytes = bytes_per_pixel.min(3);
@@ -66,8 +78,8 @@ pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
             // A 3 x 3 spread of sample points inside the cell.
             for step_y in 0..3 {
                 for step_x in 0..3 {
-                    let x = (column * 6 + 1 + step_x * 2) * width / (THUMBNAIL_COLUMNS * 6);
-                    let y = (row * 6 + 1 + step_y * 2) * height / (THUMBNAIL_ROWS * 6);
+                    let x = sample_coord(column, step_x, width, THUMBNAIL_COLUMNS);
+                    let y = sample_coord(row, step_y, height, THUMBNAIL_ROWS);
                     let start = y * bytes_per_row + x * bytes_per_pixel;
                     let pixel = &pixels[start..start + colour_bytes];
                     total += pixel.iter().map(|sample| usize::from(*sample)).sum::<usize>() / colour_bytes;
@@ -79,6 +91,11 @@ pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
     cells
 }
 
+/// Pixel index of one sample inside `cell` without overflowing `usize` on wide dimensions.
+fn sample_coord(cell: usize, step: usize, size: usize, cells: usize) -> usize {
+    ((cell * 6 + 1 + step * 2) as u128 * size as u128 / (cells * 6) as u128) as usize
+}
+
 /// True when two thumbnails differ enough to call the screen changed. Thumbnails of
 /// different sizes, or empty ones, always count as changed.
 pub fn has_changed(before: &[u8], after: &[u8]) -> bool {
@@ -87,6 +104,15 @@ pub fn has_changed(before: &[u8], after: &[u8]) -> bool {
     }
     let changed = before.iter().zip(after).filter(|(old, new)| old.abs_diff(**new) > CELL_THRESHOLD).count();
     changed as f64 >= before.len() as f64 * CHANGED_SHARE
+}
+
+/// True when two thumbnails show the same screen: no cell differs by more than a blinking
+/// caret or a ticking clock would cause. Stricter than "not [`has_changed`]", which lets a
+/// small change through. Thumbnails of different sizes, or empty ones, are never the same.
+pub fn is_same_screen(before: &[u8], after: &[u8]) -> bool {
+    !before.is_empty()
+        && before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| old.abs_diff(*new) <= CELL_THRESHOLD)
 }
 
 /// Why a capture failed.
@@ -158,6 +184,8 @@ pub const ZOOM_FACTOR: f64 = 3.0;
 /// The part of a `width` x `height` picture shown when zooming in on `(x, y)`: one
 /// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
 pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
     let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
     // A point that is not a number is read as the picture's centre; an infinite one is
     // clamped to the nearest edge like any other point outside the picture.
@@ -166,6 +194,60 @@ pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
     let left = (x - region_width / 2.0).clamp(0.0, (width - region_width).max(0.0));
     let top = (y - region_height / 2.0).clamp(0.0, (height - region_height).max(0.0));
     Region { left, top, right: left + region_width, bottom: top + region_height }
+}
+
+/// How long to wait for the screen to stop changing after the assistant has acted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleRule {
+    /// Never done sooner than this: an app needs a moment before it starts to react.
+    pub at_least: Duration,
+    /// The screen counts as still once it has not changed for this long.
+    pub still_for: Duration,
+    /// Done at this point whatever the screen does, for a video or an animation that never stops.
+    pub at_most: Duration,
+}
+
+impl Default for SettleRule {
+    fn default() -> Self {
+        Self {
+            at_least: Duration::from_millis(250),
+            still_for: Duration::from_millis(200),
+            at_most: Duration::from_millis(1200),
+        }
+    }
+}
+
+/// Decides, from pictures taken one after another, when the screen has come to rest.
+///
+/// It uses the same measure as [`has_changed`], so a blinking caret or a small animation
+/// counts as still; a page being drawn or a window sliding in does not.
+#[derive(Debug)]
+pub struct Settler {
+    rule: SettleRule,
+    previous: Vec<u8>,
+    still_since: Duration,
+}
+
+impl Settler {
+    /// Starts watching with `rule`.
+    pub fn new(rule: SettleRule) -> Self {
+        Self { rule, previous: Vec::new(), still_since: Duration::ZERO }
+    }
+
+    /// Takes the thumbnail of a picture made `elapsed` after the assistant stopped acting.
+    /// True when that picture shows a screen at rest, or when the wait has run out.
+    pub fn observe(&mut self, elapsed: Duration, thumbnail: &[u8]) -> bool {
+        if has_changed(&self.previous, thumbnail) {
+            // Also the first picture: there is nothing yet to compare it with.
+            self.still_since = elapsed;
+            self.previous.clear();
+            self.previous.extend_from_slice(thumbnail);
+        }
+        if elapsed >= self.rule.at_most {
+            return true;
+        }
+        elapsed >= self.rule.at_least && elapsed.saturating_sub(self.still_since) >= self.rule.still_for
+    }
 }
 
 /// Remembers the last picture the model was given, so pictures of an unchanged screen can
@@ -179,6 +261,16 @@ impl ChangeDetector {
     /// True if the screen in `frame` differs visibly from the last remembered one.
     pub fn is_new(&self, frame: &Frame) -> bool {
         has_changed(&self.last, &frame.thumbnail)
+    }
+
+    /// True if `frame` shows the same screen as the last remembered picture, cell for cell.
+    pub fn shows_the_same(&self, frame: &Frame) -> bool {
+        is_same_screen(&self.last, &frame.thumbnail)
+    }
+
+    /// The thumbnail of the picture the model has; empty before the first one.
+    pub fn last(&self) -> &[u8] {
+        &self.last
     }
 
     /// Remembers `frame` as the picture the model now has.
@@ -197,6 +289,203 @@ mod tests {
 
     fn layout(width: usize, height: usize) -> PixelLayout {
         PixelLayout { width, height, bytes_per_row: width * 4, bytes_per_pixel: 4 }
+    }
+
+    const fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn a_still_screen_settles_after_the_minimum_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        let still = vec![10_u8; 64];
+        assert!(!settler.observe(ms(0), &still));
+        assert!(!settler.observe(ms(100), &still));
+        assert!(!settler.observe(ms(200), &still), "still for long enough, but too soon after acting");
+        assert!(settler.observe(ms(250), &still));
+    }
+
+    #[test]
+    fn a_changing_screen_is_waited_for_until_it_rests() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(100), &[200; 64]));
+        assert!(!settler.observe(ms(250), &[90; 64]), "it changed again");
+        assert!(!settler.observe(ms(400), &[90; 64]), "still for 150 ms only");
+        assert!(settler.observe(ms(450), &[90; 64]));
+    }
+
+    #[test]
+    fn a_screen_that_never_rests_ends_the_wait_at_the_limit() {
+        let mut settler = Settler::new(SettleRule::default());
+        for step in 0..12_u64 {
+            let shade = if step % 2 == 0 { 10 } else { 200 };
+            assert!(!settler.observe(ms(step * 100), &[shade; 64]), "step {step}");
+        }
+        assert!(settler.observe(ms(1200), &[10; 64]));
+    }
+
+    #[test]
+    fn small_differences_do_not_restart_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        let mut blink = vec![10_u8; 400];
+        assert!(!settler.observe(ms(0), &blink));
+        blink[0] = 250;
+        assert!(settler.observe(ms(250), &blink), "one cell of 400 is a caret, not a change");
+    }
+
+    #[test]
+    fn a_missing_thumbnail_never_counts_as_still_before_the_limit() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[]));
+        assert!(!settler.observe(ms(600), &[]));
+        assert!(settler.observe(ms(1200), &[]));
+    }
+
+    #[test]
+    fn a_screen_still_for_exactly_the_still_time_settles() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(50), &[10; 64]));
+        assert!(!settler.observe(ms(249), &[10; 64]), "one millisecond short of both limits");
+        assert!(settler.observe(ms(250), &[10; 64]), "still for exactly 200 ms, at exactly the minimum");
+    }
+
+    #[test]
+    fn a_change_at_the_limit_still_ends_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(1100), &[10; 64]));
+        assert!(settler.observe(ms(1200), &[200; 64]), "changed this very moment, but time is up");
+    }
+
+    #[test]
+    fn a_picture_that_changes_size_restarts_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(300), &[10; 32]), "a different size counts as a change");
+        assert!(!settler.observe(ms(450), &[10; 32]), "still for 150 ms only");
+        assert!(settler.observe(ms(500), &[10; 32]));
+    }
+
+    #[test]
+    fn zero_durations_settle_on_the_first_picture() {
+        let rule = SettleRule { at_least: ms(0), still_for: ms(0), at_most: ms(1000) };
+        let mut settler = Settler::new(rule);
+        assert!(settler.observe(ms(0), &[10; 64]));
+    }
+
+    #[test]
+    fn a_minimum_longer_than_the_limit_is_cut_short_by_the_limit() {
+        let rule = SettleRule { at_least: ms(500), still_for: ms(100), at_most: ms(300) };
+        let mut settler = Settler::new(rule);
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(299), &[10; 64]), "past still_for but before at_least");
+        assert!(settler.observe(ms(300), &[10; 64]), "at_most wins over at_least");
+    }
+
+    #[test]
+    fn repeated_or_backwards_times_do_not_panic() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(300), &[10; 64]));
+        assert!(!settler.observe(ms(300), &[10; 64]), "same time again");
+        assert!(!settler.observe(ms(100), &[10; 64]), "time went backwards");
+        assert!(!settler.observe(ms(50), &[200; 64]), "a change at an earlier time");
+        assert!(!settler.observe(ms(0), &[200; 64]));
+    }
+
+    #[test]
+    fn a_first_picture_taken_late_still_has_to_be_seen_still() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(500), &[10; 64]), "past the minimum, but nothing to compare with yet");
+        assert!(!settler.observe(ms(699), &[10; 64]));
+        assert!(settler.observe(ms(700), &[10; 64]));
+    }
+
+    #[test]
+    fn the_default_rule_is_ordered_sensibly() {
+        let rule = SettleRule::default();
+        assert!(rule.still_for > Duration::ZERO);
+        assert!(rule.at_least < rule.at_most);
+        assert!(rule.still_for < rule.at_most);
+    }
+
+    #[test]
+    fn the_same_screen_allows_no_changed_cell_at_all() {
+        let before = vec![100_u8; 2560];
+        let mut after = before.clone();
+        assert!(is_same_screen(&before, &after));
+        after[7] = 116;
+        assert!(is_same_screen(&before, &after), "a caret's worth of difference");
+        after[7] = 117;
+        assert!(!is_same_screen(&before, &after), "one changed cell is a change");
+        assert!(!has_changed(&before, &after), "though far too little to send a new picture for");
+    }
+
+    #[test]
+    fn screens_that_cannot_be_compared_are_never_the_same() {
+        assert!(!is_same_screen(&[], &[]));
+        assert!(!is_same_screen(&[1, 2], &[1, 2, 3]));
+        let detector = ChangeDetector::default();
+        assert!(!detector.shows_the_same(&frame(vec![5; 16])), "nothing remembered yet");
+    }
+
+    #[test]
+    fn the_detector_recognises_the_picture_it_remembers() {
+        let mut detector = ChangeDetector::default();
+        detector.remember(&frame(vec![5; 16]));
+        assert!(detector.shows_the_same(&frame(vec![5; 16])));
+        assert!(!detector.shows_the_same(&frame(vec![90; 16])));
+    }
+
+    #[test]
+    fn the_threshold_is_exact_for_brighter_and_darker_cells_and_u8_extremes() {
+        let cases: [(u8, u8, bool); 8] = [
+            (100, 116, true),
+            (100, 117, false),
+            (116, 100, true),
+            (117, 100, false),
+            (0, 16, true),
+            (0, 17, false),
+            (255, 239, true),
+            (255, 238, false),
+        ];
+        for (before_cell, after_cell, expected) in cases {
+            let before = vec![before_cell; 8];
+            let after = vec![after_cell; 8];
+            assert_eq!(is_same_screen(&before, &after), expected, "{before_cell} vs {after_cell}");
+        }
+        assert!(!is_same_screen(&[0; 4], &[255; 4]), "black against white");
+    }
+
+    #[test]
+    fn comparing_screens_gives_the_same_answer_in_either_order() {
+        let pairs: [(Vec<u8>, Vec<u8>); 4] = [
+            (vec![10, 20, 30], vec![26, 4, 46]),
+            (vec![10, 20, 30], vec![27, 20, 30]),
+            (vec![0, 255], vec![255, 0]),
+            (vec![], vec![]),
+        ];
+        for (first, second) in pairs {
+            assert_eq!(
+                is_same_screen(&first, &second),
+                is_same_screen(&second, &first),
+                "{first:?} vs {second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_same_screen_is_never_reported_as_changed() {
+        let base = vec![100_u8; 2560];
+        let mut caret = base.clone();
+        caret[0] = 116;
+        let mut clock = base.clone();
+        for cell in clock.iter_mut().take(30) {
+            *cell = 90;
+        }
+        for after in [base.clone(), caret, clock, vec![116; 2560], vec![84; 2560]] {
+            assert!(is_same_screen(&base, &after));
+            assert!(!has_changed(&base, &after), "same screen must not count as changed");
+        }
     }
 
     #[test]
@@ -415,6 +704,17 @@ mod tests {
     }
 
     #[test]
+    fn negative_and_non_finite_picture_sizes_produce_valid_zero_regions() {
+        let zero = Region { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        for (width, height) in [(-30.0, -30.0), (f64::NAN, f64::INFINITY), (f64::NEG_INFINITY, f64::NAN)] {
+            assert_eq!(zoom_region(10.0, 20.0, width, height), zero);
+        }
+        let partial = zoom_region(100.0, 150.0, -10.0, 300.0);
+        assert_eq!((partial.left, partial.right), (0.0, 0.0));
+        assert!(partial.top >= 0.0 && partial.bottom <= 300.0 && partial.top <= partial.bottom);
+    }
+
+    #[test]
     fn nan_inputs_to_zoom_do_not_panic() {
         let _ = zoom_region(f64::NAN, f64::NAN, 1200.0, 900.0);
         let _ = zoom_region(1.0, 1.0, f64::NAN, f64::NAN);
@@ -438,5 +738,33 @@ mod tests {
         let region = zoom_region(300.0, 200.0, 900.0, 600.0);
         assert_eq!(region.right - region.left, 300.0);
         assert_eq!(region.bottom - region.top, 200.0);
+    }
+
+    #[test]
+    fn overflowing_layouts_return_no_thumbnail_without_panicking() {
+        let row_wrap = PixelLayout {
+            width: 1_usize << (usize::BITS - 2),
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: 0,
+            bytes_per_pixel: 4,
+        };
+        assert!(thumbnail(&[], row_wrap).is_empty());
+
+        let stride_overflow = PixelLayout {
+            width: THUMBNAIL_COLUMNS,
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: usize::MAX,
+            bytes_per_pixel: 1,
+        };
+        assert!(thumbnail(&[], stride_overflow).is_empty());
+
+        let total_overflow = PixelLayout {
+            width: THUMBNAIL_COLUMNS,
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: usize::MAX / (THUMBNAIL_ROWS - 1),
+            bytes_per_pixel: 4,
+        };
+        assert!(thumbnail(&[], total_overflow).is_empty());
+        assert!(sample_coord(THUMBNAIL_COLUMNS - 1, 2, usize::MAX, THUMBNAIL_COLUMNS) < usize::MAX);
     }
 }

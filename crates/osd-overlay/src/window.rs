@@ -20,7 +20,8 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, kCALineCapRound, kCALineJoinRound,
+    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction, kCALineCapRound,
+    kCALineJoinRound,
 };
 use osd_command::{Color, Command, Point, Shape, ShapeKind};
 use std::collections::HashMap;
@@ -30,6 +31,12 @@ use std::path::Path;
 const STROKE_ANIMATION_SECONDS: f64 = 0.22;
 /// Padding around label text, in points.
 const LABEL_PADDING: CGFloat = 5.0;
+/// The task pill's text size, in points.
+const HUD_FONT_SIZE: CGFloat = 13.0;
+/// The task pill's padding, in points.
+const HUD_PADDING: CGFloat = 7.0;
+/// How far below the top of the screen the task pill sits, in points: under the menu bar.
+const HUD_TOP: CGFloat = 34.0;
 
 /// The overlay window and everything drawn in it. Lives on the main thread.
 pub struct OverlayWindow {
@@ -38,6 +45,8 @@ pub struct OverlayWindow {
     cursor: CursorLayer,
     layers: HashMap<ShapeKey, Retained<CALayer>>,
     scene: Scene,
+    /// The task pill, when a task is open. Kept apart from the drawings, so `clear` leaves it.
+    hud: Option<(Retained<CALayer>, Retained<CATextLayer>)>,
     /// Screen points covered by one picture pixel.
     points_per_pixel: f64,
     /// Height of the overlay in points, used to flip the y axis.
@@ -102,6 +111,7 @@ impl OverlayWindow {
             cursor,
             layers: HashMap::new(),
             scene: Scene::default(),
+            hud: None,
             points_per_pixel,
             height: frame.size.height,
         })
@@ -171,6 +181,55 @@ impl OverlayWindow {
         self.cursor.set_mood(mood);
     }
 
+    /// Shows how loud the voice is on the agent cursor, from 0 to 1.
+    pub fn set_cursor_level(&mut self, level: f64) {
+        self.cursor.set_level(level);
+    }
+
+    /// Shows `line` in a pill at the top of the screen, or takes the pill away with `None`.
+    /// The pill is made once and its text changed in place without animation, so the clock
+    /// ticking does not make it blink.
+    pub fn set_hud(&mut self, line: Option<&str>) {
+        let Some(line) = line else {
+            if let Some((pill, _)) = self.hud.take() {
+                pill.removeFromSuperlayer();
+            }
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let (pill, text_layer) = self.hud.get_or_insert_with(|| {
+            let text_layer = CATextLayer::new();
+            text_layer.setFontSize(HUD_FONT_SIZE);
+            text_layer.setForegroundColor(Some(&cg_color(Color { r: 255, g: 255, b: 255, a: 240 })));
+            text_layer.setContentsScale(self.backing_scale);
+            let pill = CALayer::new();
+            pill.setBackgroundColor(Some(&cg_color(Color { r: 20, g: 20, b: 28, a: 200 })));
+            pill.addSublayer(&text_layer);
+            self.root.addSublayer(&pill);
+            (pill, text_layer)
+        });
+        let string = NSString::from_str(line);
+        let string_object: &AnyObject = &string;
+        // SAFETY: `setString` accepts an NSString or NSAttributedString; this is an NSString.
+        unsafe { text_layer.setString(Some(string_object)) };
+        let text_size = text_layer.preferredFrameSize();
+        let size = CGSize::new(text_size.width + HUD_PADDING * 2.0, text_size.height + HUD_PADDING * 2.0);
+        pill.setCornerRadius(size.height / 2.0);
+        let width = self.root.bounds().size.width;
+        pill.setFrame(CGRect::new(
+            CGPoint::new(((width - size.width) / 2.0).max(0.0), self.height - HUD_TOP - size.height),
+            size,
+        ));
+        text_layer.setFrame(CGRect::new(CGPoint::new(HUD_PADDING, HUD_PADDING), text_size));
+        CATransaction::commit();
+    }
+
+    /// Shows how much of a task is done around the agent cursor; `None` takes it away.
+    pub fn set_cursor_progress(&mut self, done: Option<f64>) {
+        self.cursor.set_progress(done);
+    }
+
     /// Turns the agent cursor on or off. Drawings are not affected.
     pub fn set_cursor_enabled(&mut self, is_enabled: bool) {
         self.cursor.set_enabled(is_enabled);
@@ -181,11 +240,24 @@ impl OverlayWindow {
     /// This draws the layers directly, so it works without Screen Recording permission. It is
     /// meant for checking what the overlay shows. With `is_in_motion` the picture is of this
     /// very instant, animations part-way through; without it, of everything as it ends up.
+    /// With `region`, only a box of that many overlay points centred on that picture
+    /// position is drawn: small boxes render fast enough to be the frames of a recording.
     ///
     /// # Errors
     /// Returns a description of the step that failed.
-    pub fn snapshot_png(&self, path: &Path, is_in_motion: bool) -> Result<(), String> {
-        let bounds = self.root.bounds();
+    pub fn snapshot_region_png(
+        &self,
+        path: &Path,
+        is_in_motion: bool,
+        region: Option<(Point, CGSize)>,
+    ) -> Result<(), String> {
+        let bounds = match region {
+            Some((centre, size)) => {
+                let centre = self.to_overlay(centre);
+                CGRect::new(CGPoint::new(centre.x - size.width / 2.0, centre.y - size.height / 2.0), size)
+            }
+            None => self.root.bounds(),
+        };
         let scale = self.backing_scale;
         let width = (bounds.size.width * scale).round() as usize;
         let height = (bounds.size.height * scale).round() as usize;
@@ -205,6 +277,7 @@ impl OverlayWindow {
         }
         .ok_or("could not create a bitmap")?;
         CGContext::scale_ctm(Some(&context), scale, scale);
+        CGContext::translate_ctm(Some(&context), -bounds.origin.x, -bounds.origin.y);
         CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
         CGContext::fill_rect(Some(&context), bounds);
         // The presentation copy holds what is on screen at this instant, with every running

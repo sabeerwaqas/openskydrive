@@ -1,6 +1,9 @@
 //! The real macOS event sink, built on `CGEvent`.
 
-use crate::{EventSink, InputError, KeyDown, KeyWatch, MouseAction, PersonKey, PictureGeometry, ScreenPoint};
+use crate::{
+    EventSink, InputError, KeyDown, KeyWatch, MouseAction, PersonKey, PictureGeometry, ScreenPoint,
+    WindowOnScreen,
+};
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -49,6 +52,53 @@ pub fn request_input_permission() -> bool {
     unsafe { CGRequestPostEventAccess() }
 }
 
+/// Every window on screen, from front to back. `None` when the system gives no list.
+pub fn windows_on_screen() -> Option<Vec<WindowOnScreen>> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
+    use core_graphics::geometry::CGRect;
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowListOptionOnScreenOnly, kCGWindowOwnerPID,
+    };
+
+    let list = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
+    // SAFETY: these are constant strings owned by the system for the life of the process.
+    let key = |name: CFStringRef| unsafe { CFString::wrap_under_get_rule(name) };
+    // SAFETY: reading the statics only copies a pointer the system set up at load time.
+    let (owner_key, layer_key, bounds_key, alpha_key) =
+        unsafe { (key(kCGWindowOwnerPID), key(kCGWindowLayer), key(kCGWindowBounds), key(kCGWindowAlpha)) };
+    let windows = list
+        .iter()
+        .filter_map(|item| {
+            // SAFETY: the window list is documented to hold dictionaries with string keys;
+            // the array keeps each one alive while it is read here.
+            let window: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule((*item).cast::<_>() as CFDictionaryRef) };
+            let number = |key: &CFString| window.find(key)?.downcast::<CFNumber>()?.to_i32();
+            let bounds = window.find(&bounds_key)?.downcast::<CFDictionary>()?;
+            let bounds = CGRect::from_dict_representation(&bounds)?;
+            Some(WindowOnScreen {
+                process_id: number(&owner_key)?,
+                layer: number(&layer_key)?,
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+                // A window whose alpha cannot be read is taken as visible.
+                is_visible: window
+                    .find(&alpha_key)
+                    .and_then(|alpha| alpha.downcast::<CFNumber>())
+                    .and_then(|alpha| alpha.to_f64())
+                    .is_none_or(|alpha| alpha > 0.0),
+            })
+        })
+        .collect();
+    Some(windows)
+}
+
 /// Geometry for a picture of the given pixel size that covers the whole main display.
 pub fn main_display_geometry(picture_width: f64, picture_height: f64) -> PictureGeometry {
     let bounds = CGDisplay::main().bounds();
@@ -65,8 +115,12 @@ pub struct KeyMonitor {
     _tap: CGEventTap<'static>,
 }
 
+/// The device-dependent flag macOS sets while the right Option key is down
+/// (`NX_DEVICERALTKEYMASK`), which tells it apart from the left one.
+const RIGHT_OPTION_DOWN_FLAG: u64 = 0x40;
+
 /// Watches every key press on the Mac, without changing or blocking any, and reports what
-/// the person's own presses mean. Events posted by this app are recognised by their tag and
+/// the person's own presses mean, including the talk key going down and up. Events posted by this app are recognised by their tag and
 /// ignored. Must be called on the thread whose run loop will keep running (the main thread);
 /// `on_key` is called on that thread and must return quickly.
 ///
@@ -82,7 +136,13 @@ pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMo
         CGEventTapLocation::Session,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::ListenOnly,
-        vec![CGEventType::KeyDown],
+        vec![
+            CGEventType::KeyDown,
+            CGEventType::FlagsChanged,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ],
         move |_, event_type, event| {
             if matches!(event_type, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
                 // macOS switches a tap off when it thinks it is slow. Without this the stop
@@ -92,6 +152,27 @@ pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMo
                     // SAFETY: the address is the tap's own mach port, stored below right after
                     // the tap was created; the tap, and so the port, lives until the app exits.
                     unsafe { CGEventTapEnable(address as *mut std::ffi::c_void, true) };
+                }
+                return CallbackResult::Keep;
+            }
+            if matches!(
+                event_type,
+                CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+            ) {
+                if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) != SYNTHETIC_EVENT_TAG {
+                    on_key(PersonKey::Clicked);
+                }
+                return CallbackResult::Keep;
+            }
+            if matches!(event_type, CGEventType::FlagsChanged) {
+                let key_code =
+                    u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                        .unwrap_or(u16::MAX);
+                let is_down = event.get_flags().bits() & RIGHT_OPTION_DOWN_FLAG != 0;
+                let is_synthetic =
+                    event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == SYNTHETIC_EVENT_TAG;
+                if let Some(meaning) = crate::on_modifier_change(key_code, is_down, is_synthetic) {
+                    on_key(meaning);
                 }
                 return CallbackResult::Keep;
             }
@@ -258,5 +339,21 @@ impl EventSink for CgSink {
 
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+#[cfg(test)]
+mod window_list_tests {
+    use super::windows_on_screen;
+
+    /// Reads the real window list. It may be empty where there is no screen, so only what
+    /// must hold for any answer is checked.
+    #[test]
+    fn listed_windows_have_an_owner_and_a_size() {
+        let windows = windows_on_screen().unwrap_or_default();
+        for window in &windows {
+            assert!(window.process_id > 0, "{window:?}");
+            assert!(window.width >= 0.0 && window.height >= 0.0, "{window:?}");
+        }
     }
 }

@@ -16,13 +16,47 @@
 
 mod color;
 mod draw;
+pub mod grid;
 mod key;
 mod parse;
+pub mod web_address;
 
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
 pub use key::{Key, KeyChord, Modifiers, NamedKey};
-pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, ParseError, parse_batch, parse_line};
+/// What `window` does to the frontmost window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    /// Fill the left half of the screen.
+    Left,
+    /// Fill the right half of the screen.
+    Right,
+    /// Fill the screen, below the menu bar and beside the Dock.
+    Maximize,
+    /// Send the window to the Dock.
+    Minimize,
+    /// Close the window.
+    Close,
+}
+
+pub use parse::{
+    MAX_ELEMENT_TEXT_CHARS, MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch,
+    parse_line,
+};
+
+/// What a `wait` line waits for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaitCondition {
+    /// Until the picture changes, or only the part between two corners when given.
+    Changed {
+        /// Top-left and bottom-right corners, in picture pixels; `None` watches all of it.
+        region: Option<(Point, Point)>,
+    },
+    /// Until the picture stops changing.
+    Still,
+    /// Until this text shows in the front window, as Accessibility reads it.
+    Text(String),
+}
 
 /// A point in picture pixels, origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,8 +199,20 @@ pub enum Command {
         /// Pause length in milliseconds.
         milliseconds: u64,
     },
+    /// Wait until something happens on the screen, at most `up_to_milliseconds`. Not
+    /// happening in that time fails the line, so the rest of the batch does not run.
+    Wait {
+        /// What is waited for.
+        condition: WaitCondition,
+        /// The longest wait in milliseconds.
+        up_to_milliseconds: u64,
+    },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),
+    /// Open a web page (http or https only) in the default browser.
+    OpenAddress(String),
+    /// Arrange the frontmost window.
+    Window(WindowAction),
     /// Ask where things are in the picture: descriptions separated by `;`.
     Find(String),
     /// A pointer command aimed at things described in words instead of at coordinates. The
@@ -181,6 +227,22 @@ pub enum Command {
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
+    /// Ask for the front window as a short page of text, with its controls numbered.
+    Read,
+    /// Act on a control numbered by the last `read`.
+    Element {
+        /// The control's number, `#N`.
+        number: usize,
+        /// What to do with it.
+        action: ElementAction,
+    },
+    /// Name a grid of cells on the screen, so its cells can be used as positions.
+    Grid {
+        /// The grid's name, used as `NAME:e4`.
+        name: String,
+        /// Where it is and how it is cut.
+        grid: grid::Grid,
+    },
     /// End the current turn.
     Stop,
     /// Draw or replace an annotation on the overlay.
@@ -190,6 +252,17 @@ pub enum Command {
         /// The annotation to remove; `None` removes all of them.
         id: Option<String>,
     },
+}
+
+/// What to do with a control numbered by `read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementAction {
+    /// Click it.
+    Press,
+    /// Click it, select what it holds, and type this text in its place.
+    Fill(String),
+    /// Click it to open its list, then choose the option with this name.
+    Pick(String),
 }
 
 impl Command {

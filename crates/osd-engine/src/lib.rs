@@ -5,11 +5,19 @@
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
 pub mod instructions;
+pub mod key_check;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
 pub mod realtime;
 pub mod session;
+pub mod task;
+pub mod task_desk;
+pub mod task_hud;
+pub mod update;
+pub mod wake;
+pub mod wake_cache;
+pub mod wake_gate;
 
 /// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -47,6 +55,19 @@ pub enum EngineInput {
     Reply,
     /// Remove a piece of microphone audio from the conversation, because it was only noise.
     Discard(String),
+    /// A reminder from the app about the running task, sent as a system message, with a
+    /// reply asked for. Unlike [`EngineInput::Reply`] it does not answer any sound heard.
+    Remind(String),
+    /// News for the person about their task (stopped, paused), sent as a system message,
+    /// with a reply asked for that survives the cancel of the reply it stopped: the
+    /// person's own command is what it answers.
+    Announce(String),
+    /// Words the person said, given as text because they were heard before the microphone
+    /// went to the model. No reply is requested: that comes when they stop speaking.
+    Words(String),
+    /// Forget microphone audio sent but not yet taken into the conversation, because the
+    /// assistant went to sleep in the middle of it.
+    ClearAudio,
 }
 
 /// Something the engine tells the app.
@@ -80,6 +101,17 @@ pub enum EngineEvent {
         /// The line, without its line ending.
         line: String,
     },
+    /// The model called `plan`, `step` or `finish`; answer with
+    /// [`EngineInput::CallResult`].
+    TaskCall {
+        /// The call to answer.
+        call_id: String,
+        /// Which of the task functions.
+        name: String,
+        /// The call's JSON arguments, or `None` when they were longer than
+        /// [`task_desk::MAX_ARGUMENTS`] bytes.
+        arguments: Option<String>,
+    },
     /// The model finished sending a batch of commands and is waiting for its result.
     CallFinished {
         /// The call that finished.
@@ -109,6 +141,18 @@ pub enum EngineEvent {
     },
     /// The service reported a problem. The session continues.
     Error(String),
+    /// The model called a tool an added app offers (see `SessionSettings::tools`). Answer
+    /// with [`EngineInput::CallResult`] for `call_id`.
+    ToolCall {
+        /// The call's id.
+        call_id: String,
+        /// The tool's name, as offered.
+        name: String,
+        /// Its arguments, a JSON text as the model wrote it.
+        arguments: String,
+    },
+    /// The tokens a reply used, just before its [`EngineEvent::ResponseDone`].
+    Usage(protocol::Usage),
 }
 
 /// Why a session ended abnormally.

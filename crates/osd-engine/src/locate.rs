@@ -44,6 +44,20 @@ impl LocateError {
     }
 }
 
+/// The service's explanation of a refusal, as it may be logged. A refused key is answered
+/// with part of the key quoted, so the explanation of a 401 or 403 is not kept.
+pub fn refusal_reason(status: u16, body: Option<&Value>) -> String {
+    match status {
+        401 | 403 => "the key was not accepted".to_owned(),
+        _ => body
+            .and_then(|body| body["error"]["message"].as_str())
+            .unwrap_or("no reason given")
+            .chars()
+            .take(300)
+            .collect(),
+    }
+}
+
 /// Splits `find` text into its targets: parts separated by `;`, trimmed, empty ones dropped.
 /// May return more than [`MAX_TARGETS`]; the caller refuses such a request so that nothing
 /// is dropped without a word.
@@ -93,13 +107,13 @@ pub fn parse_response(
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|item| item["type"].as_str() == Some("message"))
         .filter_map(|item| item["content"].as_array())
         .flatten()
+        .filter(|part| part["type"].as_str() == Some("output_text"))
         .filter_map(|part| part["text"].as_str())
         .collect();
-    let (start, end) = text.find('{').zip(text.rfind('}')).ok_or(LocateError::Unreadable)?;
-    let answer: Value = serde_json::from_str(text.get(start..=end).ok_or(LocateError::Unreadable)?)
-        .map_err(|_| LocateError::Unreadable)?;
+    let answer = last_json_object(&text).ok_or(LocateError::Unreadable)?;
     let position = |value: &Value| -> Option<(u32, u32)> {
         let pair = value.as_array().filter(|pair| pair.len() == 2)?;
         let (x, y) = (pair[0].as_f64()?, pair[1].as_f64()?);
@@ -109,6 +123,26 @@ pub fn parse_response(
         is_inside.then_some((x as u32, y as u32))
     };
     Ok((1..=count).map(|number| position(&answer[number.to_string()])).collect())
+}
+
+/// Returns the last complete top-level JSON object in `text`, ignoring stray braces in
+/// surrounding prose and skipping nested objects inside one that already parsed.
+fn last_json_object(text: &str) -> Option<Value> {
+    let mut last = None;
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find('{') {
+        let start = cursor + offset;
+        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && value.is_object()
+        {
+            cursor = start + stream.byte_offset().max(1);
+            last = Some(value);
+        } else {
+            cursor = start + 1;
+        }
+    }
+    last
 }
 
 /// Writes the result of a lookup as a note for the voice model.
@@ -171,13 +205,8 @@ impl LocateClient {
             .map_err(|error| LocateError::Network(kind_of(&error)))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            // The service's own explanation never holds the key.
-            let reason = response.body_mut().read_json::<Value>().ok();
-            let reason = reason
-                .as_ref()
-                .and_then(|body| body["error"]["message"].as_str())
-                .unwrap_or("no reason given");
-            return Err(LocateError::Refused(status, reason.chars().take(300).collect()));
+            let body = response.body_mut().read_json::<Value>().ok();
+            return Err(LocateError::Refused(status, refusal_reason(status, body.as_ref())));
         }
         let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
         parse_response(&body, targets.len(), width, height)
@@ -266,5 +295,87 @@ mod tests {
     fn the_note_lists_found_and_missing_targets() {
         let note = describe(&["a".to_owned(), "b".to_owned()], &[Some((1, 2)), None]);
         assert_eq!(note, "Found \"a\" at 1,2. Not found: \"b\". ");
+    }
+
+    #[test]
+    fn a_refused_key_is_not_quoted_in_the_reason() {
+        let body = json!({ "error": { "message": "Incorrect API key provided: sk-test-*****6789." } });
+        for status in [401, 403] {
+            let reason = refusal_reason(status, Some(&body));
+            assert!(!reason.contains("sk-"), "{status}: {reason}");
+        }
+        let body = json!({ "error": { "message": "Invalid image." } });
+        assert_eq!(refusal_reason(400, Some(&body)), "Invalid image.");
+        assert_eq!(refusal_reason(400, None), "no reason given");
+        let long = json!({ "error": { "message": "é".repeat(500) } });
+        assert_eq!(refusal_reason(400, Some(&long)).chars().count(), 300);
+    }
+
+    #[test]
+    fn reasoning_and_refusal_text_are_ignored() {
+        let body = json!({
+            "output": [
+                { "type": "reasoning", "content": [{ "type": "reasoning_text", "text": "maybe {\"1\":[1,2]}" }] },
+                { "type": "message", "content": [
+                    { "type": "refusal", "text": "{\"1\":[3,4]}" },
+                    { "type": "output_text", "text": "{\"1\":[500,600]}" },
+                    { "type": "refusal", "text": "{\"1\":[7,8]}" }
+                ] },
+                { "type": "reasoning", "content": [{ "type": "output_text", "text": "{\"1\":[9,9]}" }] }
+            ]
+        });
+        assert_eq!(parse_response(&body, 1, 1280, 828).ok(), Some(vec![Some((500, 600))]));
+
+        let only_reasoning = json!({
+            "output": [
+                { "type": "reasoning", "content": [
+                    { "type": "reasoning_text", "text": "{\"1\":[1,2]}" },
+                    { "type": "output_text", "text": "{\"1\":[9,9]}" }
+                ] },
+                { "type": "message", "content": [
+                    { "type": "refusal", "refusal": "cannot" },
+                    { "type": "refusal", "text": "{\"1\":[7,8]}" }
+                ] }
+            ]
+        });
+        assert!(matches!(parse_response(&only_reasoning, 1, 1280, 828), Err(LocateError::Unreadable)));
+    }
+
+    #[test]
+    fn stray_braces_in_prose_and_nested_objects_do_not_break_parsing() {
+        assert_eq!(
+            parse_response(&response("The {Save} button is at {\"1\":[100,200]}."), 1, 1280, 828).ok(),
+            Some(vec![Some((100, 200))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":[100,200]} (format {x, y})"), 1, 1280, 828).ok(),
+            Some(vec![Some((100, 200))])
+        );
+        assert_eq!(
+            parse_response(&response("é{保存} {\"1\":[5,6]} 🎉"), 1, 1280, 828).ok(),
+            Some(vec![Some((5, 6))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":\"a{b}c\",\"2\":[3,4]}"), 2, 1280, 828).ok(),
+            Some(vec![None, Some((3, 4))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":{\"nested\":[1,2]},\"2\":[3,4]}"), 2, 1280, 828).ok(),
+            Some(vec![None, Some((3, 4))])
+        );
+        assert_eq!(
+            parse_response(&response("first {\"1\":[1,2]}, actually {\"1\":[30,40]}"), 1, 1280, 828).ok(),
+            Some(vec![Some((30, 40))])
+        );
+        let split_parts = json!({
+            "output": [{
+                "type": "message",
+                "content": [
+                    { "type": "output_text", "text": "{\"1\":" },
+                    { "type": "output_text", "text": "[7,8]}" }
+                ]
+            }]
+        });
+        assert_eq!(parse_response(&split_parts, 1, 1280, 828).ok(), Some(vec![Some((7, 8))]));
     }
 }

@@ -2099,6 +2099,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-speech"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9eb609f9d2a25e0f8b76954f3acaa58348ce2a91285fe867643b2224ac4d263"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-avf-audio",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-uniform-type-identifiers"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2138,8 +2150,10 @@ dependencies = [
  "osd-engine",
  "osd-input",
  "osd-inspect",
+ "osd-mcp",
  "osd-overlay",
  "rpassword",
+ "security-framework",
  "serde_json",
  "tokio",
  "tracing",
@@ -2166,6 +2180,7 @@ dependencies = [
  "objc2",
  "objc2-avf-audio",
  "objc2-foundation",
+ "objc2-speech",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -2230,6 +2245,14 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-foundation",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "osd-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

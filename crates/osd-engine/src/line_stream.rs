@@ -185,12 +185,13 @@ impl LineStream {
 
     /// Adds one UTF-16 code unit, joining surrogate pairs.
     fn push_code_unit(&mut self, unit: u16, lines: &mut Vec<String>) {
+        if (0xD800..0xDC00).contains(&unit) {
+            self.flush_unpaired_surrogate();
+            self.high_surrogate = Some(unit);
+            return;
+        }
         let units = match self.high_surrogate.take() {
             Some(high) => vec![high, unit],
-            None if (0xD800..0xDC00).contains(&unit) => {
-                self.high_surrogate = Some(unit);
-                return;
-            }
             None => vec![unit],
         };
         for decoded in char::decode_utf16(units) {
@@ -217,10 +218,12 @@ impl LineStream {
 
     fn end_line(&mut self, lines: &mut Vec<String>) {
         self.flush_unpaired_surrogate();
-        let line = std::mem::take(&mut self.line);
-        let line = line.strip_suffix('\r').unwrap_or(&line);
+        let mut line = std::mem::take(&mut self.line);
+        if line.ends_with('\r') {
+            line.pop();
+        }
         if !line.trim().is_empty() {
-            lines.push(line.to_owned());
+            lines.push(line);
         }
     }
 }
@@ -261,6 +264,12 @@ mod tests {
     fn keeps_leading_spaces_and_drops_blank_lines() {
         let lines = feed_all(&["{\"commands\":\"text   x\\r\\n\\n  \\nclick\\n\"}"]);
         assert_eq!(lines, vec!["text   x", "click"]);
+    }
+
+    #[test]
+    fn end_line_strips_trailing_cr_and_skips_whitespace_only_cr_lines() {
+        let lines = feed_all(&["{\"commands\":\"move 1,2\\r\\n   \\r\\n\\r\\nclick\\r\"}"]);
+        assert_eq!(lines, vec!["move 1,2", "click"]);
     }
 
     #[test]
@@ -368,6 +377,20 @@ mod tests {
         let lines = feed_all(&["{\"commands\":\"text a\\ud83dX\\ude00 b\"}"]);
         assert!(lines[0].starts_with("text a"));
         assert!(!lines[0].contains('😀'), "unpaired surrogates must not be glued together: {lines:?}");
+    }
+
+    #[test]
+    fn consecutive_high_surrogates_keep_the_second_for_a_following_low_surrogate() {
+        assert_eq!(feed_all(&["{\"commands\":\"text \\ud83d\\ud83d\\ude00\"}"]), vec!["text \u{FFFD}😀"]);
+        assert_eq!(
+            feed_all(&["{\"commands\":\"text \\ud83d", "\\ud83d", "\\ude00\"}"]),
+            vec!["text \u{FFFD}😀"]
+        );
+        assert_eq!(
+            feed_all(&["{\"commands\":\"text \\ud83d\\ud83d\\ud83d\\ude00\"}"]),
+            vec!["text \u{FFFD}\u{FFFD}😀"]
+        );
+        assert_eq!(feed_all(&["{\"commands\":\"text \\ud83d\\ud83dX\"}"]), vec!["text \u{FFFD}\u{FFFD}X"]);
     }
 
     #[test]
