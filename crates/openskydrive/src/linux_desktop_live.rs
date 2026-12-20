@@ -143,6 +143,8 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                 options.portal_input,
             ),
             voice: options.voice.clone(),
+            is_text_only: false,
+            tools: Vec::new(),
         },
         max_session,
     };
@@ -273,6 +275,26 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                         });
                     }
                 }
+                EngineEvent::TaskCall { call_id, .. } => {
+                    had_call = true;
+                    let _ = inputs.send(EngineInput::CallResult {
+                        call_id,
+                        report: "Task tracking is unavailable in this Linux session.".to_owned(),
+                        picture: None,
+                        zoom: None,
+                        should_reply: true,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, .. } => {
+                    had_call = true;
+                    let _ = inputs.send(EngineInput::CallResult {
+                        call_id,
+                        report: "No additional tools are configured in this Linux session.".to_owned(),
+                        picture: None,
+                        zoom: None,
+                        should_reply: true,
+                    });
+                }
                 EngineEvent::CallAborted { call_id } => {
                     let _ = work_sender.send(ToolWork::Aborted { call_id });
                     if let Some(executor) = &event_executor {
@@ -308,6 +330,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                     tracing::warn!(message, "Realtime service error");
                     print_line("OpenSkyDrive", &message);
                 }
+                EngineEvent::Usage(_) => {}
             }
             true
         };

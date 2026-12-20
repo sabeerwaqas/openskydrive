@@ -75,7 +75,12 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
-        settings: SessionSettings { instructions: launch_only_instructions(), voice: options.voice.clone() },
+        settings: SessionSettings {
+            instructions: launch_only_instructions(),
+            voice: options.voice.clone(),
+            is_text_only: false,
+            tools: Vec::new(),
+        },
         max_session,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -181,6 +186,26 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                         should_reply: true,
                     });
                 }
+                EngineEvent::TaskCall { call_id, .. } => {
+                    had_call = true;
+                    let _ = inputs.send(EngineInput::CallResult {
+                        call_id,
+                        report: "Task tracking is unavailable in this Linux session.".to_owned(),
+                        picture: None,
+                        zoom: None,
+                        should_reply: true,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, .. } => {
+                    had_call = true;
+                    let _ = inputs.send(EngineInput::CallResult {
+                        call_id,
+                        report: "No additional tools are configured in this Linux session.".to_owned(),
+                        picture: None,
+                        zoom: None,
+                        should_reply: true,
+                    });
+                }
                 EngineEvent::CallAborted { call_id } => {
                     call_reports.remove(&call_id);
                     failed_calls.remove(&call_id);
@@ -219,6 +244,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                     tracing::warn!(message, "Realtime service error");
                     print_line("OpenSkyDrive", &message);
                 }
+                EngineEvent::Usage(_) => {}
             }
             true
         };

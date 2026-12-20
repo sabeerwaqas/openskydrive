@@ -1257,10 +1257,11 @@ mod tests {
         assert!(!executor.is_holding());
         assert!(!executor.is_button_held());
         let retry_events = &executor.sink().inner.events[before_retry..];
+        let b_keycode = keymap::stroke_for_char('b').expect("mapped key").keycode;
         assert_eq!(
             retry_events,
             &[
-                RecordedEvent::Key { keycode: 0x0B, is_down: false, modifiers: Modifiers::default() },
+                RecordedEvent::Key { keycode: b_keycode, is_down: false, modifiers: Modifiers::default() },
                 RecordedEvent::Mouse {
                     action: MouseAction::Up,
                     button: MouseButton::Left,
@@ -1353,9 +1354,11 @@ mod tests {
         let before_retry = executor.sink().inner.events.len();
         executor.release_all().expect("retry succeeds");
         assert!(!executor.is_holding());
+        let b_keycode = keymap::stroke_for_char('b').expect("mapped key").keycode;
+        let a_keycode = keymap::stroke_for_char('a').expect("mapped key").keycode;
         assert_eq!(
             key_events(&executor.sink().inner.events[before_retry..]),
-            vec![(0x0B, false), (0x00, false)]
+            vec![(b_keycode, false), (a_keycode, false)]
         );
     }
 
