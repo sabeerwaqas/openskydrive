@@ -19,7 +19,7 @@ does not provide a global annotation overlay or full macOS-equivalent interrupti
 | Accessibility | Snapshot model and text rendering | AXUIElement | AT-SPI over the accessibility bus; Linux `inspect` reads the active window and bounded accessible text |
 | Audio | CPAL streams and sample conversion | AVAudio voice processing for echo cancellation | CPAL microphone; OpenCode voice mode transcribes locally with whisper.cpp and speaks locally through Speech Dispatcher. Linux echo cancellation is unavailable |
 | Credentials | API-key type and environment override | macOS Keychain via `security` | `keyring` Secret Service backend; set/check/delete round trip verified on this GNOME host |
-| Application launch | Command model | Launch Services and `.app` discovery | `launch` resolves exact names/IDs and delegates to GIO; live tool handler accepts only `open` |
+| Application launch | Command model | Launch Services and `.app` discovery | `launch` resolves exact names/IDs and delegates to GIO; live sessions accept `open APP NAME` and validated HTTP(S) addresses |
 | Model provider | Realtime API client | OpenAI Realtime | `start --opencode` uses the OpenCode CLI; `start --codex` uses the Codex CLI. OpenAI Realtime remains the default path |
 | Logs/configuration | Session record format | `~/Library/Logs/OpenSkyDrive` | Session logs use `$XDG_STATE_HOME/openskydrive`, falling back to `~/.local/state/openskydrive` |
 | Permissions/diagnostics | CLI shape | Accessibility, Screen Recording, microphone prompts | `doctor` probes session type, ScreenCast and RemoteDesktop portals, PipeWire, AT-SPI, Secret Service, and GIO. Portal input is opt-in and requests permission at session start |

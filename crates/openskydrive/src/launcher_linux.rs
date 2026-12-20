@@ -1,6 +1,7 @@
-//! Launches installed applications through their XDG desktop entries.
+//! Launches installed applications and web addresses through Linux desktop services.
 
 use anyhow::{Context, bail};
+use osd_command::web_address;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,6 +64,24 @@ pub fn launch_by_name(requested: &str) -> anyhow::Result<String> {
         bail!("GIO could not launch `{}`: {}", app.id, detail.trim());
     }
     Ok(app.name.clone())
+}
+
+/// Opens a validated web address in the user's default browser.
+///
+/// # Errors
+/// Returns an error when the address is not a plain HTTP(S) URL or GIO cannot open it.
+pub fn open_address(address: &str) -> anyhow::Result<String> {
+    let address =
+        web_address::web_address(address).context("only safe HTTP or HTTPS addresses can be opened")?;
+    let output = Command::new("gio")
+        .args(["open", &address])
+        .output()
+        .context("could not run `gio`; install GLib's GIO command-line tools")?;
+    let display_address = web_address::loggable_address(&address);
+    if !output.status.success() {
+        bail!("GIO could not open {display_address} (status {}).", output.status);
+    }
+    Ok(format!("Asked the default browser to open {display_address}."))
 }
 
 fn data_directories() -> Vec<PathBuf> {
@@ -226,5 +245,12 @@ mod tests {
         assert!(launch_by_name("").is_err());
         assert!(launch_by_name("../somewhere").is_err());
         assert!(launch_by_name("/usr/bin/true").is_err());
+    }
+
+    #[test]
+    fn refuses_non_web_schemes_before_invoking_gio() {
+        for address in ["file:///etc/passwd", "javascript:alert(1)", "https://user@example.com"] {
+            assert!(open_address(address).is_err());
+        }
     }
 }

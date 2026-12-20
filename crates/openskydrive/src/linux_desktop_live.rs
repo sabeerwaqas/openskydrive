@@ -452,6 +452,9 @@ pub(super) fn execute_command(
         Command::Open(name) => launcher_linux::launch_by_name(&name)
             .map(|app| format!("Launched {app}."))
             .map_err(|error| error.to_string()),
+        Command::OpenAddress(address) => {
+            launcher_linux::open_address(&address).map_err(|error| error.to_string())
+        }
         Command::Inspect => inspect_active_window(),
         Command::Draw(_) | Command::Clear { .. } => Err(
             "A global click-through drawing overlay is unavailable in this Wayland session. Use the target app's own drawing controls."
@@ -563,7 +566,10 @@ fn launch_command(line: &str) -> Result<String, String> {
         Ok(Command::Open(name)) => launcher_linux::launch_by_name(&name)
             .map(|app| format!("Launched {app}."))
             .map_err(|error| error.to_string()),
-        Ok(_) => Err("This session can launch installed apps only; start with `--portal-input` for approved pointer and keyboard control.".to_owned()),
+        Ok(Command::OpenAddress(address)) => {
+            launcher_linux::open_address(&address).map_err(|error| error.to_string())
+        }
+        Ok(_) => Err("This session can launch installed apps and open web addresses only; start with `--portal-input` for approved pointer and keyboard control.".to_owned()),
         Err(error) => Err(format!("The command was not understood: {error}")),
     }
 }
@@ -649,6 +655,7 @@ mod tests {
     #[test]
     fn launch_only_dispatch_rejects_non_launch_commands() {
         assert!(launch_command("click 10,20").is_err());
+        assert!(launch_command("open file:///etc/passwd").is_err());
         assert_eq!(parse_line("open Google Chrome"), Ok(Command::Open("Google Chrome".to_owned())));
     }
 }

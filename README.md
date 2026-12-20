@@ -38,8 +38,8 @@ Ubuntu support is experimental and is not feature-equivalent to macOS. On Linux,
 `openskydrive inspect` reads the active window through AT-SPI when the application exposes
 its accessibility tree. Prefer selecting a single window: a display capture is not filtered
 for protected applications. A restricted live Realtime session can see portal-approved screen
-pictures at startup and when you speak, and can launch installed apps when you ask; it cannot
-otherwise control the desktop. On a Wayland session, `start --portal-input` additionally asks
+pictures at startup and when you speak, launch installed apps, and open user-requested web
+addresses; it cannot otherwise control the desktop. On a Wayland session, `start --portal-input` additionally asks
 the desktop portal for explicit screen, pointer, and keyboard approval. The approved session
 supports absolute-coordinate mouse actions, mapped keyboard input, scrolling after positioning,
 app launching, and AT-SPI inspection. This is opt-in and limited: Wayland does not report
