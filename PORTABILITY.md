@@ -1,73 +1,4 @@
-# Linux portability audit
-
-## Current architecture
-
-OpenSkyDrive is a Cargo workspace with shared command parsing, realtime model protocol,
-input-command execution, capture-frame processing, overlay scene state, accessibility
-rendering, and CPAL audio streams. macOS retains its full desktop-control runtime. Linux has
-portal-backed screen snapshots, an opt-in RemoteDesktop portal input path, accessibility
-inspection, credential management, audio-device checks, and XDG application launching. Linux
-does not provide a global annotation overlay or full macOS-equivalent interruption handling.
-
-| Area | Shared code | macOS backend | Linux status / intended backend |
-|---|---|---|---|
-| Commands and model protocol | `osd-command`, `osd-engine` | None required | Reuse unchanged |
-| Screen capture | Frames, sizing, thumbnails, zoom regions | ScreenCaptureKit | `capture` and Linux `start` use user-selected XDG ScreenCast/PipeWire frames; `start` refreshes at session start and speech onset. No continuous change watcher or protected-app exclusion |
-| Mouse and keyboard | Input executor, event sink, held-input tracking | CoreGraphics events | Wayland `--portal-input` uses explicit RemoteDesktop consent for absolute pointer, keyboard, and positioned scroll actions. Relative motion and click-without-coordinate are refused. X11 is unimplemented |
-| Input interruption | Stop gesture state machine | CoreGraphics event tap; synthetic events carry a marker | Wayland portal input cannot observe physical user input. Voice interruption and Ctrl-C are supported; manual-input interruption is not |
-| Overlay | Scene and cursor state | AppKit click-through window | Global click-through overlay is unavailable on Linux; use drawing tools in the target application |
-| Accessibility | Snapshot model and text rendering | AXUIElement | AT-SPI over the accessibility bus; Linux `inspect` reads the active window and bounded accessible text |
-| Audio | CPAL streams and sample conversion | AVAudio voice processing for echo cancellation | CPAL microphone; OpenCode voice mode transcribes locally with whisper.cpp and speaks locally through Speech Dispatcher. Linux echo cancellation is unavailable |
-| Credentials | API-key type and environment override | macOS Keychain via `security` | `keyring` Secret Service backend; set/check/delete round trip verified on this GNOME host |
-| Application launch | Command model | Launch Services and `.app` discovery | `launch` resolves exact names/IDs and delegates to GIO; live sessions accept `open APP NAME` and validated HTTP(S) addresses |
-| Model provider | Realtime API client | OpenAI Realtime | `start --opencode` uses the OpenCode CLI; `start --codex` uses the Codex CLI. OpenAI Realtime remains the default path |
-| Logs/configuration | Session record format | `~/Library/Logs/OpenSkyDrive` | Session logs use `$XDG_STATE_HOME/openskydrive`, falling back to `~/.local/state/openskydrive` |
-| Permissions/diagnostics | CLI shape | Accessibility, Screen Recording, microphone prompts | `doctor` probes session type, ScreenCast and RemoteDesktop portals, PipeWire, AT-SPI, Secret Service, and GIO. Portal input is opt-in and requests permission at session start |
-
-## Ubuntu build and install
-
-The Linux scripts are separate from macOS packaging. Install Rust 1.90 or later with rustup
-and the Ubuntu native dependencies listed in the [README](README.md), then run
-`scripts/linux-build.sh release`. `scripts/linux-install.sh` builds the release binary and
-installs it, the application icon, and the terminal-backed desktop entry under `~/.local` by
-default; set `PREFIX` or pass an absolute prefix to change the destination. The prefix's `bin`
-directory must be on `PATH` for the desktop entry to find `openskydrive`.
-
-Store the Realtime API key with `openskydrive credentials set`; the prompt does not echo it
-and Linux does not fall back to a plaintext file. Session logs use
-`$XDG_STATE_HOME/openskydrive` or `~/.local/state/openskydrive`. The desktop entry launches
-`openskydrive start` in a terminal so Ctrl-C remains available as a stop/release action.
-
-## Linux screen-aware launch preview
-
-`openskydrive start` connects to Realtime, accepts microphone input, or accepts one typed
-request with `--no-audio --say "Open Google Chrome"`. Without `--portal-input`, it requests a
-user-selected ScreenCast source, sends an initial image, refreshes the picture when speech
-begins, and only allows application launching through XDG/GIO. With `--portal-input`, one
-user-approved RemoteDesktop session supplies both screen and input access. The controlled
-mode implements absolute-coordinate move/click/drag, text and mapped keys, scroll after a
-positioned pointer action, app launching, and AT-SPI inspection. It rejects relative movement,
-coordinate-free clicks, visual-target commands, zoom, drawing overlays, and shell commands.
-The session is not equivalent to macOS: physical input is invisible to the app and cannot
-interrupt it. Keep away from the mouse and keyboard while actions run; stop using voice or
-Ctrl-C. Ctrl-C attempts to release held input before exit. Microphone samples are silenced
-during assistant playback because Linux echo cancellation is unavailable. Typed no-audio mode
-exits after the reply; voice mode stays active until Ctrl-C.
-
-`start --opencode --portal-input` starts a repeated spoken-request loop without an OpenAI API
-key. Whisper.cpp transcribes English locally; Speech Dispatcher speaks replies
-locally. On first run, the app downloads a pinned, SHA-256-verified speech model (~148 MB) to
-the XDG cache. Only recognized text and selected screen images go to the hosted OpenCode model,
-after a session-level terminal confirmation; raw microphone audio is not uploaded. The model
-defaults to `opencode/nemotron-3.5-super-vl-free`. The integration uses a private temporary
-workspace and a no-tools agent, restricts returned actions to OpenSkyDrive's parsed command
-language, and tries to delete the OpenCode session at the end. Provider retention, availability,
-and rate limits still apply. Voice input is English-only, turn-based, and cannot interrupt a
-model request or action; say “stop listening” between turns or press Ctrl-C. `--no-audio --say
-"..."` still performs one typed request. Use `--portal-input` for approved pointer and keyboard
-actions. The original OpenAI Realtime path remains unchanged and still needs its own API key.
-
-`start --codex --portal-input` uses the locally installed Codex CLI and requires Codex
+ `start --codex --portal-input` uses the locally installed Codex CLI and requires Codex
 authentication. API-key authentication uses OpenAI API billing; an OpenRouter key is not
 compatible. The app asks before sending recognized text and selected screen images. Codex runs
 ephemerally with shell, web search, apps, hooks, and subagents disabled, a read-only sandbox,
@@ -185,3 +116,6 @@ completed a live turn. The Linux runtime is not equivalent to the full macOS ass
 accessibility inspection is wired through
 AT-SPI, but its process-name credential-app protection is not equivalent to macOS bundle
 identifiers and must not be treated as a complete security boundary.
+Some snap-confined applications may also deny AT-SPI requests through AppArmor D-Bus policy;
+when that happens, inspection is unavailable for that application, though screen-image
+understanding may still work.

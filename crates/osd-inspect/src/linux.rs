@@ -177,9 +177,13 @@ fn is_missing_interface(error: &atspi::zbus::Error) -> bool {
 }
 
 fn accessibility_error(error: impl std::fmt::Display) -> InspectError {
-    InspectError::AccessibilityUnavailable(format!(
-        "{error}. Check that your desktop session has an active AT-SPI accessibility bus."
-    ))
+    let error = error.to_string();
+    let guidance = if error.contains("AppArmor policy") {
+        "AT-SPI access is blocked by an AppArmor policy; use the screen image for this app or an app package that permits accessibility access."
+    } else {
+        "Check that your desktop session has an active AT-SPI accessibility bus."
+    };
+    InspectError::AccessibilityUnavailable(format!("{error}. {guidance}"))
 }
 
 fn reject_protected_process(process_id: u32) -> Result<(), InspectError> {
@@ -233,5 +237,16 @@ mod tests {
     fn does_not_match_unrelated_process_names() {
         assert!(!protected_name("/usr/bin/firefox"));
         assert!(!protected_name("org.gnome.TextEditor"));
+    }
+
+    #[test]
+    fn reports_apparmor_access_denials_without_suggesting_a_desktop_setting_fix() {
+        let error = accessibility_error("An AppArmor policy prevents this sender from sending this message");
+        let InspectError::AccessibilityUnavailable(message) = error else {
+            panic!("expected accessibility error");
+        };
+        assert!(message.contains("blocked by an AppArmor policy"));
+        assert!(message.contains("use the screen image"));
+        assert!(!message.contains("active AT-SPI accessibility bus"));
     }
 }

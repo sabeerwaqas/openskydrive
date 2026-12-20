@@ -36,8 +36,10 @@ Ubuntu support is experimental and is not feature-equivalent to macOS. On Linux,
 `openskydrive doctor` reports detected desktop capabilities, `openskydrive capture
 /tmp/screen.jpg` saves one user-selected XDG portal capture through PipeWire, and
 `openskydrive inspect` reads the active window through AT-SPI when the application exposes
-its accessibility tree. Prefer selecting a single window: a display capture is not filtered
-for protected applications. A restricted live Realtime session can see portal-approved screen
+its accessibility tree. Snap-confined apps may deny AT-SPI access through AppArmor even when
+the accessibility bus is available; in that case, inspection reports the policy denial and
+screen-image understanding may still work. Prefer selecting a single window: a display capture
+is not filtered for protected applications. A restricted live Realtime session can see portal-approved screen
 pictures at startup and when you speak, launch installed apps, and open user-requested web
 addresses; it cannot otherwise control the desktop. On a Wayland session, `start --portal-input` additionally asks
 the desktop portal for explicit screen, pointer, and keyboard approval. The approved session
